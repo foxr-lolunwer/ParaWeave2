@@ -1,0 +1,621 @@
+package dev.foxr.paraweave.intellij
+
+import com.intellij.codeInsight.CodeInsightSettings
+import com.intellij.codeInsight.editorActions.SmartBackspaceMode
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.components.service
+import com.intellij.ide.projectView.ProjectViewSettings
+import com.intellij.ide.projectView.TreeStructureProvider
+import com.intellij.ide.projectView.impl.nodes.PsiDirectoryNode
+import com.intellij.ide.projectView.impl.nodes.PsiFileNode
+import com.intellij.lang.annotation.HighlightSeverity
+import com.intellij.psi.PsiManager
+import com.intellij.psi.codeStyle.CodeStyleManager
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.WritingAccessProvider
+import com.intellij.util.IncorrectOperationException
+import dev.foxr.paraweave.intellij.editor.EfdfCommenter
+import dev.foxr.paraweave.intellij.lang.EfdfFile
+import dev.foxr.paraweave.intellij.preview.CompilationFiles
+import dev.foxr.paraweave.intellij.preview.CompilationOutput
+import dev.foxr.paraweave.intellij.preview.EditorPreviews
+import dev.foxr.paraweave.intellij.preview.PreviewKind
+import dev.foxr.paraweave.intellij.preview.ReferenceList
+import dev.foxr.paraweave.intellij.preview.ReferenceSetting
+import dev.foxr.paraweave.intellij.preview.ReferenceSettings
+import dev.foxr.paraweave.intellij.preview.canCompilePath
+import dev.foxr.paraweave.intellij.preview.chooserStart
+import dev.foxr.paraweave.intellij.preview.createEfdfFile
+import dev.foxr.paraweave.intellij.preview.efdfFileName
+import dev.foxr.paraweave.intellij.preview.isPreviewPath
+import dev.foxr.paraweave.intellij.preview.liftFile
+import dev.foxr.paraweave.intellij.preview.liftablePath
+import dev.foxr.paraweave.intellij.preview.newReferenceTemplate
+import dev.foxr.paraweave.intellij.preview.projectRoot
+import dev.foxr.paraweave.intellij.preview.previewMessage
+import dev.foxr.paraweave.intellij.projectview.EfdfNestingProvider
+import dev.foxr.paraweave.project.EditorFolding
+import dev.foxr.paraweave2.ParaWeaveEngine
+import dev.foxr.paraweave2.Diagnostic
+import dev.foxr.paraweave2.SourceFile
+import java.awt.event.MouseEvent
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.Path
+import javax.swing.JScrollPane
+import javax.swing.JTextArea
+import javax.swing.ScrollPaneConstants
+
+class PlatformIntegrationTest : BasePlatformTestCase() {
+    fun testSmartBackspaceSeparatesIndentedEfdfEntries() {
+        val settings = CodeInsightSettings.getInstance()
+        val previousMode = settings.backspaceMode
+        try {
+            settings.backspaceMode = SmartBackspaceMode.AUTOINDENT
+            myFixture.configureByText("example.efdf", """
+                early_transport_plane = {
+                        &replace = true
+                        &use = @common_data::ban_tech
+                    }
+            """.trimIndent())
+            val editor = myFixture.editor
+            val document = editor.document
+            for (entry in listOf("&replace", "&use", "}")) {
+                editor.caretModel.moveToOffset(document.text.indexOf(entry))
+                val linesBefore = document.lineCount
+                // Extra indentation can take one Backspace before the platform joins the lines.
+                repeat(2) {
+                    if (document.lineCount == linesBefore) {
+                        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_BACKSPACE)
+                    }
+                }
+                assertEquals("Backspace should join the line at " + entry, linesBefore - 1, document.lineCount)
+            }
+            assertEquals(
+                "early_transport_plane = { &replace = true &use = @common_data::ban_tech }",
+                document.text,
+            )
+        } finally {
+            settings.backspaceMode = previousMode
+        }
+    }
+
+    fun testDeletingEfdfLineBreakKeepsAdjacentEntriesSeparated() {
+        myFixture.configureByText("example.efdf", "a = one\n<caret>b = two")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_BACKSPACE)
+        assertEquals("a = one b = two", myFixture.editor.document.text)
+        myFixture.checkResult("a = one <caret>b = two")
+        myFixture.performEditorAction(IdeActions.ACTION_UNDO)
+        assertEquals("a = one\nb = two", myFixture.editor.document.text)
+
+        myFixture.configureByText("example.efdf", "a = one<caret>\nb = two")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_DELETE)
+        myFixture.checkResult("a = one<caret> b = two")
+
+        myFixture.configureByText("example.efdf", "a = one<selection>\n    </selection>b = two")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_DELETE)
+        myFixture.checkResult("a = one b = two")
+
+        myFixture.configureByText("example.efdf", "a = one <caret>\nb = two")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_DELETE)
+        myFixture.checkResult("a = one <caret>b = two")
+
+        myFixture.configureByText("example.efdf", "a = one<caret>\nb = two\nc = three<caret>\nd = four")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_DELETE)
+        myFixture.checkResult("a = one<caret> b = two\nc = three<caret> d = four")
+    }
+
+    fun testJoinLinesKeepsEfdfEntriesSeparatedAndPlainTextDeleteIsUnaffected() {
+        myFixture.configureByText("example.efdf", "a = one<caret>\nb = two")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_JOIN_LINES)
+        myFixture.checkResult("a = one b = two")
+
+        myFixture.configureByText("example.txt", "one<caret>\ntwo")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_DELETE)
+        myFixture.checkResult("one<caret>two")
+    }
+
+    fun testUpdatedLanguageAndRegions() {
+        val source = """
+            #region Fleet
+            &modifier_file = "original.txt"
+            fleet%main = {
+            models = (1 2)
+            names = ["One" "Two"]
+            }
+            #endregion
+        """.trimIndent()
+        val file = myFixture.configureByText("fleet.txt.efdf", source)
+        assertInstanceOf(file, EfdfFile::class.java)
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+        assertTrue(EditorFolding.regions(source).any { it.placeholder == "Fleet" })
+        assertEquals("#", EfdfCommenter().getLineCommentPrefix())
+        assertNull(EfdfCommenter().getBlockCommentPrefix())
+        WriteCommandAction.runWriteCommandAction(project) {
+            CodeStyleManager.getInstance(project).reformat(file)
+        }
+        assertTrue(file.text.lines().any { it.startsWith("    models") })
+    }
+
+    fun testDiscardedSyntaxAndReferenceDiagnostics() {
+        myFixture.configureByText("fleet.txt.efdf", "&flag = { enabled = yes }")
+        assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any { it.description?.contains("Unknown directive") == true })
+        myFixture.configureByText("fleet.ref.efdf", "&export = \"fleet\" &define = { names = [\"One\"] }")
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+    }
+
+    fun testParameterDefaultsHighlightAsEfdfWithoutExtraBraces() {
+        myFixture.configureByText("fleet.txt.efdf", """
+            amount_${'$'}{amount = 'low'} = {
+                label = ${'$'}{label = "Low } tier"}
+                description = f"Tier ${'$'}{tier = 1}"
+            }
+        """.trimIndent())
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+
+        myFixture.configureByText("fleet.txt.efdf", "amount = ${'$'}{amount = low}")
+        assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any {
+            it.description == "A parameter default requires a number, quoted text, or a literal array in '[]'"
+        })
+    }
+
+    fun testArrayDefaultsAndRepeatIndexHighlightWithoutExtraBraces() {
+        myFixture.configureByText("example.txt.efdf", """
+            ai_will_do = {
+                &repeat = {
+                    items = ${'$'}{modifiers = [
+                        { block = { label = "}" names = [naval (air)] } }
+                        # a comment with an unmatched }
+                    ]}
+                    template = { modifier%${'$'}{index} = ${'$'}{block} }
+                }
+                categories = (naval naval)
+                &unique = [categories]
+            }
+        """.trimIndent())
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+    }
+
+    fun testReferenceStatusAndPreviewSnapshot() {
+        val root = Path.of("test-plugin-files").toAbsolutePath()
+        val base = root.resolve("base.txt")
+        val reference = root.resolve("fleet.ref.efdf")
+        val current = root.resolve("overlay.txt.efdf")
+        val files = CompilationFiles(root, mapOf(
+            base to "fleet = { x = 1 y = 20 }",
+            reference to "&export = \"fleet\" &define = { width = 40 }",
+            current to """
+                &modifier_file = "base.txt"
+                &import = ["fleet"]
+                fleet = { x = @fleet::width }
+            """.trimIndent(),
+        ))
+        val rows = files.references(listOf(ReferenceSetting("fleet.ref.efdf"), ReferenceSetting("missing.ref.efdf")))
+        assertTrue(rows.first().active)
+        assertFalse(rows.last().active)
+        assertNotNull(rows.last().issue)
+        val preview = ParaWeaveEngine.compile(files.source(current), rows.filter { it.active }.mapNotNull { it.source }, files.options)
+        assertTrue(preview.successful)
+        assertTrue(preview.text.orEmpty().contains("x = 40"))
+        assertTrue(preview.text.orEmpty().contains("y = 20"))
+    }
+
+    fun testObjectInsertionCompletionAndModifierWarning() {
+        myFixture.configureByText("overlay.gui.efdf", """
+            &modifier_file = "original.gui"
+            ui = { iconType%badge = { &bef<caret> } }
+        """.trimIndent())
+        myFixture.completeBasic()
+        assertTrue("&before" in myFixture.editor.document.text)
+
+        val body = "ui = { iconType%badge = { &after = iconType%background } }"
+        myFixture.configureByText("standalone.gui.efdf", body)
+        val warning = myFixture.doHighlighting(HighlightSeverity.WARNING).single {
+            it.description == "'&after' is ignored without '&modifier_file'"
+        }
+        assertEquals(HighlightSeverity.WARNING, warning.severity)
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+
+        myFixture.configureByText("overlay.gui.efdf", "&modifier_file = \"original.gui\"\n$body")
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.WARNING))
+    }
+
+    fun testRepeatableObjectWeakWarningsOnlyMarkDeclarations() {
+        myFixture.configureByText("screen.gui.efdf", """
+            guiTypes = {
+                ContainerWindowType = {
+                    name = singleton
+                    position = { x = 1 y = 2 }
+                    iconType%view = { spriteType = GFX_icon }
+                }
+            }
+        """.trimIndent())
+        val gui = myFixture.doHighlighting(HighlightSeverity.WEAK_WARNING).filter { it.severity == HighlightSeverity.WEAK_WARNING }
+        assertEquals(listOf("Add a virtual key to the repeatable object 'ContainerWindowType'"), gui.map { it.description })
+
+        myFixture.configureByText("icons.gfx.efdf", """
+            spriteTypes = { spriteType = { name = GFX_icon textureFile = image } }
+            objectTypes = { pdxmesh%ship = { name = ship } }
+        """.trimIndent())
+        val gfx = myFixture.doHighlighting(HighlightSeverity.WEAK_WARNING).filter { it.severity == HighlightSeverity.WEAK_WARNING }
+        assertEquals(listOf("Add a virtual key to the repeatable object 'spriteType'"), gfx.map { it.description })
+    }
+
+    fun testModifierPreviewLiftsUnsavedNativeInputAndDisplaysEfdfAsIs() {
+        val root = Path.of("test-modifier-preview").toAbsolutePath()
+        val overlay = root.resolve("overlay.gfx.efdf")
+        val native = root.resolve("game/objects.GFX")
+        val efdf = root.resolve("base.gui.efdf")
+        val efdfText = "guiTypes = { containerWindowType%one = { name = one } }\n"
+        val files = CompilationFiles(root, mapOf(
+            overlay to "&modifier_file = \"!{game}/objects.GFX\"\nunfinished = {",
+            native to "objectTypes = { pdxmesh = { name = mesh } }",
+            efdf to efdfText,
+        ))
+        val base = ParaWeaveEngine.resolveModifierInput(files.source(overlay), mapOf("game" to native.parent))
+        assertEquals(native, base.path)
+        assertTrue(files.previewModifier(requireNotNull(base.path)).text.orEmpty().contains("pdxmesh%mesh"))
+        assertEquals(efdfText, files.previewModifier(efdf).text)
+    }
+
+    fun testCompilationDiagnosticsCanWrapLongLocationsAndMessages() {
+        val view = CompilationOutput()
+        val issue = Diagnostic("/root/" + "long-directory/".repeat(28) + "overlay.gui.efdf", 0, 12, 9, "A long compile issue")
+        view.showResult("", listOf(issue.previewMessage()))
+        val scroll = view.components.single() as JScrollPane
+        val text = scroll.viewport.view as JTextArea
+        assertTrue(text.lineWrap)
+        assertEquals(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER, scroll.horizontalScrollBarPolicy)
+        assertTrue(text.text.endsWith("overlay.gui.efdf:12:9\nA long compile issue"))
+        view.showResult("Read-only preview opened", listOf(issue.previewMessage()))
+        assertTrue(text.text.startsWith("Read-only preview opened\n\n"))
+        assertTrue(text.text.endsWith("A long compile issue"))
+    }
+
+    fun testPreviewFilesOpenReadOnlyAndReuseEachPreviewKind() {
+        val source = myFixture.addFileToProject("source.gui.efdf", "screen = {}\n").virtualFile
+        val previews = project.service<EditorPreviews>()
+        val editors = FileEditorManager.getInstance(project)
+        val documents = FileDocumentManager.getInstance()
+        val staged = mutableListOf<VirtualFile>()
+        fun open(kind: PreviewKind, name: String, text: String): VirtualFile {
+            val preview = previews.write(kind, name, text)
+            staged += preview.file
+            previews.open(preview, source)
+            return preview.file
+        }
+
+        try {
+            val compiled = open(PreviewKind.COMPILED, "source.GUI", "screen = { x = 1 }\n")
+            val disk = Path.of(compiled.path)
+            assertEquals("compiled-preview.gui", compiled.name)
+            assertTrue(isPreviewPath(disk))
+            assertNull(liftablePath(compiled))
+            assertEquals(source, previews.sourceFor(compiled))
+            assertTrue(editors.isFileOpen(compiled))
+            assertFalse(WritingAccessProvider.isPotentiallyWritable(compiled, project))
+            val document = requireNotNull(documents.getDocument(compiled))
+            assertFalse(document.isWritable)
+
+            val sameFile = open(PreviewKind.COMPILED, "other.gui", "screen = { x = 2 }\n")
+            assertEquals(compiled, sameFile)
+            assertEquals("screen = { x = 2 }\n", document.text)
+            assertEquals(document.text, Files.readString(disk))
+            assertFalse(document.isWritable)
+
+            val lifted = open(PreviewKind.LIFTED, "original.gui.efdf", "screen%base = {}\n")
+            assertEquals("lifted-preview.gui.efdf", lifted.name)
+            assertEquals(EfdfFile::class.java, PsiManager.getInstance(project).findFile(lifted)?.javaClass)
+            assertTrue(editors.isFileOpen(compiled))
+            assertTrue(editors.isFileOpen(lifted))
+
+            val changedSuffix = open(PreviewKind.COMPILED, "icons.gfx", "spriteTypes = {}\n")
+            assertEquals("compiled-preview.gfx", changedSuffix.name)
+            assertFalse(Files.exists(disk))
+            assertFalse(editors.isFileOpen(compiled))
+            assertTrue(editors.isFileOpen(changedSuffix))
+            assertTrue(editors.isFileOpen(lifted))
+            assertEquals(source, previews.sourceFor(lifted))
+            assertEquals(source, previews.sourceFor(changedSuffix))
+        } finally {
+            for (file in staged.distinct()) {
+                if (file.isValid) editors.closeFile(file)
+                Files.deleteIfExists(Path.of(file.path))
+            }
+        }
+    }
+
+    fun testReferenceListDisplaysExportAndKeepsSameNamesIndependent() {
+        val root = Path.of("test-plugin-files").toAbsolutePath()
+        val first = "a/first.ref.efdf"
+        val second = "b/second.ref.efdf"
+        val missing = "missing.ref.efdf"
+        val files = CompilationFiles(root, mapOf(
+            root.resolve(first) to "# &export: \"ignored\"\n&export: \"shared\"",
+            root.resolve(second) to "&export = \"shared\"",
+        ))
+        val settings = project.service<ReferenceSettings>()
+        val previous = settings.snapshot()
+        try {
+            settings.replace(listOf(first, second, missing).map { ReferenceSetting(it) })
+            settings.setReferenceEnabled(second, false)
+            val list = ReferenceList()
+            list.showRows(files.references(settings.snapshot()))
+            list.setSize(250, 150)
+
+            assertEquals("shared", list.model.getElementAt(0).text)
+            assertEquals("shared", list.model.getElementAt(1).text)
+            assertTrue(list.isItemSelected(0))
+            assertFalse(list.isItemSelected(1))
+            val missingCheckBox = list.model.getElementAt(2)
+            list.cellRenderer.getListCellRendererComponent(list, missingCheckBox, 2, false, false)
+            assertFalse(missingCheckBox.isEnabled)
+            fun tooltip(index: Int): String? {
+                val row = requireNotNull(list.getCellBounds(index, index))
+                return list.getToolTipText(MouseEvent(list, MouseEvent.MOUSE_MOVED, 0, 0, 5, row.y + 1, 0, false))
+            }
+            assertEquals(root.resolve(first).toString(), tooltip(0))
+            assertEquals(root.resolve(second).toString(), tooltip(1))
+            assertTrue(tooltip(2).orEmpty().contains("File missing or unreadable"))
+        } finally {
+            settings.replace(previous)
+        }
+    }
+
+    fun testPathTableUsesTheEditorSnapshotAndConfigurationFilesAreSkipped() {
+        val root = Path.of("test-plugin-files").toAbsolutePath()
+        val table = root.resolve("local.paths.efdf")
+        val base = root.resolve("standalone")
+        val original = base.resolve("base.gui")
+        val overlay = root.resolve("overlay.gui.efdf")
+        val sourceRoot = base.toString().replace('\\', '/')
+        val files = CompilationFiles(root, mapOf(
+            table to "vanilla = \"$sourceRoot\"",
+            original to "fleet = { x = 4 y = 20 }",
+            overlay to "&modifier_file = \"!{vanilla}/base.gui\"\nfleet = { x = 9 }",
+        ))
+        val selected = files.pathTable("local.paths.efdf")
+        assertNull(selected.issue)
+        assertEquals(base, selected.options.pathAliases["vanilla"])
+        val result = ParaWeaveEngine.compile(files.source(overlay), options = selected.options)
+        assertTrue(result.successful)
+        assertTrue(result.text.orEmpty().contains("x = 9"))
+        assertTrue(result.text.orEmpty().contains("y = 20"))
+        assertFalse(canCompilePath("local.paths.efdf"))
+        assertFalse(canCompilePath("example.mod.efdf"))
+        assertNotNull(files.pathTable("missing.paths.efdf").issue)
+    }
+
+    fun testConfigurationContextActionsRegisterTheCorrectInputs() {
+        val settings = project.service<ReferenceSettings>()
+        val root = requireNotNull(projectRoot(project))
+        val directory = Files.createTempDirectory("paraweave-context-")
+        val reference = directory.resolve("fleet.REF.efdf")
+        val table = directory.resolve("local.paths.efdf")
+        try {
+            Files.writeString(reference, "&export = \"fleet\"")
+            Files.writeString(table, "")
+            val fileSystem = LocalFileSystem.getInstance()
+            val refFile = requireNotNull(fileSystem.refreshAndFindFileByNioFile(reference))
+            val tableFile = requireNotNull(fileSystem.refreshAndFindFileByNioFile(table))
+            assertEquals(fileSystem.findFileByNioFile(directory), chooserStart(directory))
+
+            val manager = ActionManager.getInstance()
+            val add = requireNotNull(manager.getAction("ParaWeave.AddReferenceFiles"))
+            val select = requireNotNull(manager.getAction("ParaWeave.SelectPathTable"))
+            val refEvent = context(add, refFile)
+            add.update(refEvent)
+            assertTrue(refEvent.presentation.isEnabledAndVisible)
+            add.actionPerformed(refEvent)
+            add.actionPerformed(refEvent)
+            assertEquals(reference, root.resolve(settings.snapshot().single().path))
+
+            val tableEvent = context(select, tableFile)
+            select.update(tableEvent)
+            assertTrue(tableEvent.presentation.isEnabledAndVisible)
+            select.actionPerformed(tableEvent)
+            assertEquals(table, root.resolve(settings.pathTable))
+
+            val wrongType = context(add, tableFile)
+            add.update(wrongType)
+            assertFalse(wrongType.presentation.isVisible)
+        } finally {
+            settings.replace(emptyList())
+            settings.pathTable = ""
+            Files.deleteIfExists(reference)
+            Files.deleteIfExists(table)
+            Files.deleteIfExists(directory)
+        }
+    }
+
+    fun testLiftActionUsesSupportedFilesAndKeepsExistingEfdf() {
+        val directory = Files.createTempDirectory("paraweave-lift-")
+        val source = directory.resolve("fleet.GUI")
+        val output = directory.resolve("fleet.GUI.efdf")
+        val invalid = directory.resolve("invalid.txt")
+        val invalidOutput = directory.resolve("invalid.txt.efdf")
+        try {
+            Files.writeString(source, "fleet = { x = 4 }")
+            Files.writeString(invalid, "fleet = {")
+            val fileSystem = LocalFileSystem.getInstance()
+            val virtualSource = requireNotNull(fileSystem.refreshAndFindFileByNioFile(source))
+            val action = requireNotNull(ActionManager.getInstance().getAction("ParaWeave.LiftFile"))
+
+            val sourceEvent = context(action, virtualSource)
+            action.update(sourceEvent)
+            assertTrue(sourceEvent.presentation.isEnabledAndVisible)
+            val editorEvent = context(action, virtualSource, ActionPlaces.EDITOR_POPUP)
+            action.update(editorEvent)
+            assertTrue(editorEvent.presentation.isEnabledAndVisible)
+
+            assertEquals(output, liftFile(source, "fleet = { x = 9 }"))
+            val contents = Files.readString(output)
+            assertTrue(contents.contains("x = 9"))
+            assertEquals("fleet = { x = 4 }", Files.readString(source))
+            assertThrows(FileAlreadyExistsException::class.java) { liftFile(source) }
+            assertEquals(contents, Files.readString(output))
+
+            val virtualOutput = requireNotNull(fileSystem.refreshAndFindFileByNioFile(output))
+            val outputEvent = context(action, virtualOutput)
+            action.update(outputEvent)
+            assertFalse(outputEvent.presentation.isVisible)
+
+            Files.delete(output)
+            assertThrows(FileAlreadyExistsException::class.java) {
+                liftFile(source) { Files.writeString(output, "created concurrently") }
+            }
+            assertEquals("created concurrently", Files.readString(output))
+            Files.delete(output)
+            liftFile(source, "guiTypes = { containerWindowType = { name = screen position = { x = 3 } } }")
+            val lifted = Files.readString(output)
+            assertTrue("containerWindowType%screen" in lifted)
+            assertTrue("position = {" in lifted)
+            assertThrows(IOException::class.java) { liftFile(invalid) }
+            assertFalse(Files.exists(invalidOutput))
+        } finally {
+            Files.deleteIfExists(invalidOutput)
+            Files.deleteIfExists(invalid)
+            Files.deleteIfExists(output)
+            Files.deleteIfExists(source)
+            Files.deleteIfExists(directory)
+        }
+    }
+
+    fun testNewEfdfActionCreatesEmptyFileUsingSelectedSuffix() {
+        assertEquals("fleet.efdf", efdfFileName("fleet"))
+        assertEquals("fleet.txt.efdf", efdfFileName("fleet", ".txt.efdf"))
+        assertEquals("fleet.txt.efdf", efdfFileName("fleet.txt", ".txt.efdf"))
+        assertEquals("fleet.efdf", efdfFileName("fleet.efdf"))
+        assertEquals("fleet.txt.efdf", efdfFileName("fleet.efdf", ".txt.efdf"))
+        assertNull(efdfFileName(""))
+        assertNull(efdfFileName("../fleet"))
+
+        val directory = Files.createTempDirectory("paraweave-new-")
+        val name = requireNotNull(efdfFileName("fleet", ".gfx.efdf"))
+        val output = directory.resolve(name)
+        try {
+            val virtualDirectory = requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(directory))
+            val action = requireNotNull(ActionManager.getInstance().getAction("ParaWeave.NewEfdfFile"))
+            val directoryEvent = context(action, virtualDirectory)
+            action.update(directoryEvent)
+            assertTrue(directoryEvent.presentation.isEnabledAndVisible)
+
+            val file = createEfdfFile(project, virtualDirectory, name)
+            assertInstanceOf(file, EfdfFile::class.java)
+            assertEquals("", Files.readString(output))
+            assertThrows(IncorrectOperationException::class.java) { createEfdfFile(project, virtualDirectory, name) }
+            assertTrue(Files.exists(output))
+        } finally {
+            Files.deleteIfExists(output)
+            Files.deleteIfExists(directory)
+        }
+    }
+
+    fun testNewReferenceTemplateAddsOnlyNamedReferencesAndPositionsCaret() {
+        val filled = newReferenceTemplate(" fleet_templates ", true)
+        val blank = newReferenceTemplate("", true)
+        val unchecked = newReferenceTemplate("ignored", false)
+        assertEquals(unchecked, blank)
+        assertFalse(blank.addToReferences)
+        assertEquals("&export: \"", blank.text.take(blank.caretOffset))
+        assertEquals("\"\n\n&define = {\n    \n}\n", blank.text.drop(blank.caretOffset))
+        assertTrue(filled.addToReferences)
+        assertTrue(filled.text.take(filled.caretOffset).endsWith("&define = {\n    "))
+        assertEquals("\n}\n", filled.text.drop(filled.caretOffset))
+        val reference = ParaWeaveEngine.readReference(SourceFile("fleet.ref.efdf", filled.text))
+        assertEquals("fleet_templates", reference.exportName)
+        assertEmpty(reference.diagnostics)
+
+        val directory = Files.createTempDirectory("paraweave-new-reference-")
+        val settings = project.service<ReferenceSettings>()
+        val previous = settings.snapshot()
+        try {
+            settings.replace(emptyList())
+            val folder = requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(directory))
+            val namedFile = createEfdfFile(project, folder, "fleet.ref.efdf", filled)
+            val unnamedFile = createEfdfFile(project, folder, "unnamed.ref.efdf", blank)
+            val documents = FileDocumentManager.getInstance()
+            assertEquals(filled.text, documents.getDocument(namedFile.virtualFile)?.text)
+            assertEquals(blank.text, documents.getDocument(unnamedFile.virtualFile)?.text)
+            assertEquals(filled.text, Files.readString(directory.resolve("fleet.ref.efdf")).replace("\r\n", "\n"))
+            assertEquals(blank.text, Files.readString(directory.resolve("unnamed.ref.efdf")).replace("\r\n", "\n"))
+            val root = requireNotNull(projectRoot(project))
+            val entry = settings.snapshot().single()
+            assertEquals(directory.resolve("fleet.ref.efdf"), root.resolve(entry.path))
+            assertTrue(entry.enabled)
+        } finally {
+            settings.replace(previous)
+            FileUtil.delete(directory.toFile())
+        }
+    }
+
+    fun testProjectTreeNestsOnlyMatchingOutputsBesideCompilableSources() {
+        val directory = Files.createTempDirectory("paraweave-nesting-")
+        try {
+            Files.createDirectory(directory.resolve("other"))
+            val paths = listOf(
+                "fleet.gui.efdf", "fleet.gui", "fleet.gui.efdf.efdf", "plain.efdf", "plain",
+                "references.ref.efdf", "references.ref.efdf.efdf", "references.ref",
+                "workspace.paths.efdf", "workspace.paths",
+                "example.mod.efdf", "example.mod", "missing.txt.efdf", "other/missing.txt",
+            ).map { Files.writeString(directory.resolve(it), "") }
+            val fileSystem = LocalFileSystem.getInstance()
+            val psi = PsiManager.getInstance(project)
+            val settings = object : ProjectViewSettings {}
+            val folder = requireNotNull(psi.findDirectory(requireNotNull(fileSystem.refreshAndFindFileByNioFile(directory))))
+            val parent = PsiDirectoryNode(project, folder, settings)
+            val nodes = paths.map { path ->
+                val file = requireNotNull(psi.findFile(requireNotNull(fileSystem.refreshAndFindFileByNioFile(path))))
+                PsiFileNode(project, file, settings)
+            }
+            val provider = TreeStructureProvider.EP.findExtensionOrFail(EfdfNestingProvider::class.java, project)
+            val result = provider.modify(parent, nodes, settings).filterIsInstance<PsiFileNode>()
+                .associateBy { it.virtualFile?.name }
+            assertEquals(
+                setOf(
+                    "fleet.gui.efdf.efdf", "plain.efdf", "references.ref.efdf", "references.ref.efdf.efdf",
+                    "references.ref", "workspace.paths.efdf", "workspace.paths", "example.mod.efdf",
+                    "example.mod", "missing.txt.efdf", "missing.txt",
+                ),
+                result.keys,
+            )
+
+            val top = result.getValue("fleet.gui.efdf.efdf")
+            val original = top.children.filterIsInstance<PsiFileNode>().single()
+            assertEquals("fleet.gui.efdf", original.virtualFile?.name)
+            val output = original.children.filterIsInstance<PsiFileNode>().single()
+            assertEquals("fleet.gui", output.virtualFile?.name)
+            assertTrue(top.contains(requireNotNull(output.virtualFile)))
+            val plainOutput = result.getValue("plain.efdf").children.filterIsInstance<PsiFileNode>().single()
+            assertEquals("plain", plainOutput.virtualFile?.name)
+
+            val nestingDisabled = object : ProjectViewSettings {
+                override fun isUseFileNestingRules() = false
+            }
+            assertSame(nodes, provider.modify(parent, nodes, nestingDisabled))
+        } finally {
+            FileUtil.delete(directory.toFile())
+        }
+    }
+
+    private fun context(action: AnAction, file: VirtualFile, place: String = ActionPlaces.PROJECT_VIEW_POPUP): AnActionEvent {
+        val data = SimpleDataContext.builder()
+            .add(CommonDataKeys.PROJECT, project)
+            .add(CommonDataKeys.VIRTUAL_FILE, file)
+            .build()
+        return AnActionEvent.createFromAnAction(action, null, place, data)
+    }
+}

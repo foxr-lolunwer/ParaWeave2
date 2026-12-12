@@ -1,0 +1,55 @@
+<idea-plugin>
+    <id>dev.foxr.paraweave.efdf</id>
+    <name>ParaWeave EFDF</name>
+    <vendor>Foxr</vendor>
+    <description>EFDF editing, compilation, and previews with ParaWeaveEngine 2.</description>
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <fileType name="ParaWeave EFDF" language="EFDF" implementationClass="dev.foxr.paraweave.intellij.lang.EfdfFileType" fieldName="INSTANCE" extensions="efdf"/>
+        <lang.parserDefinition language="EFDF" implementationClass="dev.foxr.paraweave.intellij.lang.EfdfParserDefinition"/>
+        <lang.syntaxHighlighterFactory language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfHighlighterFactory"/>
+        <colorSettingsPage implementation="dev.foxr.paraweave.intellij.editor.EfdfColorSettings"/>
+        <lang.braceMatcher language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfBraceMatcher"/>
+        <quoteHandler fileType="ParaWeave EFDF" className="dev.foxr.paraweave.intellij.editor.EfdfQuoteHandler"/>
+        <lang.commenter language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfCommenter"/>
+        <editorActionHandler action="EditorBackSpace" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfBackspaceHandler"
+                             order="before backspace.lang, before backspace.for.selection"/>
+        <editorActionHandler action="EditorDelete" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfDeleteHandler"
+                             order="before delete.for.selection, before delete.in.column.mode"/>
+        <editorFactoryListener implementation="dev.foxr.paraweave.intellij.editor.RegionPreview"/>
+        <lang.foldingBuilder language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfFolding"/>
+        <lang.formatter language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfFormatting"/>
+        <langCodeStyleSettingsProvider implementation="dev.foxr.paraweave.intellij.editor.EfdfCodeStyle"/>
+        <applicationConfigurable id="paraweave.folding" bundle="messages.EfdfBundle" key="fold.title" instance="dev.foxr.paraweave.intellij.editor.FoldingConfigurable"/>
+        <externalAnnotator language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfDiagnostics"/>
+        <annotator language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfHighlighting"/>
+        <completion.contributor language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfCompletion"/>
+        <treeStructureProvider implementation="dev.foxr.paraweave.intellij.projectview.EfdfNestingProvider"
+                               order="before NestingTreeStructureProvider"/>
+        <toolWindow id="ParaWeave" anchor="right" factoryClass="dev.foxr.paraweave.intellij.preview.PreviewWindow"/>
+        <writingAccessProvider implementation="dev.foxr.paraweave.intellij.preview.PreviewWritingAccess"/>
+        <notificationGroup id="ParaWeave" displayType="BALLOON"/>
+    </extensions>
+    <actions>
+        <action id="ParaWeave.AddReferenceFiles" class="dev.foxr.paraweave.intellij.preview.AddReferenceFilesAction"
+                text="Add to ParaWeave References">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+        <action id="ParaWeave.SelectPathTable" class="dev.foxr.paraweave.intellij.preview.SelectPathTableAction"
+                text="Use as ParaWeave Path Table">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+        <action id="ParaWeave.LiftFile" class="dev.foxr.paraweave.intellij.preview.LiftFileAction"
+                text="Lift to EFDF">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+        <action id="ParaWeave.NewEfdfFile" class="dev.foxr.paraweave.intellij.preview.NewEfdfFileAction"
+                text="EFDF File">
+            <add-to-group group-id="NewGroup" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>
