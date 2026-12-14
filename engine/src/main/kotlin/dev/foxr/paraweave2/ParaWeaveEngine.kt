@@ -1,7 +1,6 @@
 package dev.foxr.paraweave2
 
 import java.io.IOException
-import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -65,12 +64,13 @@ object ParaWeaveEngine {
     ): EngineResult {
         val index = ReferenceIndex.build(references)
         val warnings = linkedSetOf<Diagnostic>()
+        val inputs = linkedSetOf<Path>()
         val compiled = result {
             val base = liftOriginal(original, forceVirtualKeys)
             return@result CompileSession(index, CompileOptions(forceVirtualKeys), listOf(overlay))
-                .renderOverlay(overlay, base, warnings)
+                .renderOverlay(overlay, base, warnings, inputs)
         }
-        return withReferenceDiagnostics(index, compiled.copy(diagnostics = warnings.toList() + compiled.diagnostics))
+        return withReferenceDiagnostics(index, compiled.copy(diagnostics = warnings.toList() + compiled.diagnostics, modifierInputs = inputs))
     }
 
     @JvmStatic
@@ -100,6 +100,17 @@ object ParaWeaveEngine {
         ModifierInputResult(modifier?.let { resolveModifierPath(it, pathAliases) })
     } catch (failure: EngineFailure) {
         ModifierInputResult(null, listOf(failure.diagnostic))
+    }
+
+    @JvmStatic
+    fun readOutputFile(source: SourceFile): OutputFileResult = try {
+        if (isConfigurationFile(source.name) || source.name.endsWith(".ref.efdf", true)) {
+            OutputFileResult(null)
+        } else {
+            OutputFileResult(outputTarget(source, Parser(source).readHeader()).name)
+        }
+    } catch (failure: EngineFailure) {
+        OutputFileResult(null, listOf(failure.diagnostic))
     }
 
     @JvmStatic
@@ -143,14 +154,19 @@ object ParaWeaveEngine {
     }
 }
 
-private fun liftOriginal(source: SourceFile, forced: Set<String>, virtualObjects: Set<String> = emptySet()): PdxValue.Block =
-    Lifter(forced, virtualObjects).lift(Parser(source, native = true).read())
+private fun liftOriginal(source: SourceFile, forced: Set<String>, virtualObjects: Set<String> = emptySet()): PdxValue.Block {
+    if (source.name.endsWith(".yml", true) || source.name.endsWith(".yaml", true)) {
+        Location(source, 0).fail("Native YAML input is unavailable; write HOI4 localization in a '.yml.efdf' file")
+    }
+    return Lifter(forced, virtualObjects).lift(Parser(source, native = true).read())
+}
 
 private data class DataFile(
     val body: Expr.Block,
     val imports: List<ImportId>,
     val modifier: Entry.ModifierFile?,
     val placementWarnings: List<Diagnostic>,
+    val output: OutputTarget,
 )
 
 private fun parseData(source: SourceFile): DataFile {
@@ -170,11 +186,14 @@ private fun parseData(source: SourceFile): DataFile {
                 modifier = entry
             }
             is Entry.Export -> entry.at.fail("A reference file has no PDX output")
+            is Entry.Localization, is Entry.OutputName -> {
+                if (entries.any { it !is Entry.Define }) entry.at.fail("Output metadata belongs in the data file header")
+            }
             else -> entries += entry
         }
     }
     val placementWarnings = if (modifier == null) parser.inactivePlacementWarnings() else emptyList()
-    return DataFile(root.copy(entries = entries), imports, modifier, placementWarnings)
+    return DataFile(root.copy(entries = entries), imports, modifier, placementWarnings, outputTarget(source, root.entries))
 }
 
 private class CompileSession(
@@ -186,10 +205,17 @@ private class CompileSession(
         sourcePath(source.name)?.let { it to source.text }
     }.toMap()
     private val bases = ConcurrentHashMap<Path, Result<Base>>()
+    private val objectSources = ConcurrentHashMap<Path, Result<ObjectSource>>()
+    private val dependencySnapshots = ConcurrentHashMap<Path, Result<SourceFile>>()
 
     private sealed interface Base {
         data class Native(val block: PdxValue.Block) : Base
         data class Efdf(val data: DataFile) : Base
+    }
+
+    private sealed interface ObjectSource {
+        data class Native(val block: PdxValue.Block) : ObjectSource
+        data class Efdf(val block: Expr.Block) : ObjectSource
     }
 
     fun compile(source: SourceFile): EngineResult {
@@ -198,17 +224,18 @@ private class CompileSession(
         return try {
             val active = linkedSetOf<Path>()
             sourcePath(source.name)?.let { active.add(it) }
-            val block = build(parseData(source), active, inputs, warnings)
-            EngineResult(render(block, efdf = false), warnings.toList(), inputs)
+            val parsed = parseData(source)
+            val block = build(parsed, active, inputs, warnings)
+            EngineResult(parsed.output.render(block), warnings.toList(), inputs, parsed.output.name)
         } catch (failure: EngineFailure) {
             EngineResult(null, warnings.toList() + failure.diagnostic, inputs)
         }
     }
 
-    fun renderOverlay(source: SourceFile, base: PdxValue.Block, warnings: MutableSet<Diagnostic>): String {
+    fun renderOverlay(source: SourceFile, base: PdxValue.Block, warnings: MutableSet<Diagnostic>, inputs: MutableSet<Path>): String {
         val parsed = parseData(source)
         parsed.modifier?.at?.fail("The deprecated patch API requires an overlay without '&modifier_file'")
-        return render(apply(parsed, base, warnings), efdf = false)
+        return parsed.output.render(apply(parsed, base, warnings, inputs))
     }
 
     private fun build(
@@ -217,7 +244,7 @@ private class CompileSession(
         inputs: MutableSet<Path>,
         warnings: MutableSet<Diagnostic>,
     ): PdxValue.Block {
-        val modifier = data.modifier ?: return apply(data, null, warnings)
+        val modifier = data.modifier ?: return apply(data, null, warnings, inputs)
         val path = resolveModifierPath(modifier, options.pathAliases)
         inputs.add(path)
         if (!active.add(path)) modifier.at.fail("Cyclic '&modifier_file' dependency: $path")
@@ -234,7 +261,7 @@ private class CompileSession(
                 is Base.Native -> base.block
                 is Base.Efdf -> build(base.data, active, inputs, warnings)
             }
-            return apply(data, block, warnings)
+            return apply(data, block, warnings, inputs)
         } finally {
             active.remove(path)
         }
@@ -242,7 +269,7 @@ private class CompileSession(
 
     private fun loadBase(path: Path): Result<Base> {
         return try {
-            val source = SourceFile(path.toString(), snapshots[path] ?: options.readFile(path))
+            val source = readSource(path)
             val base = if (path.toString().endsWith(".efdf", ignoreCase = true)) {
                 Base.Efdf(parseData(source))
             } else {
@@ -258,34 +285,49 @@ private class CompileSession(
         }
     }
 
-    private fun apply(data: DataFile, base: PdxValue.Block?, warnings: MutableSet<Diagnostic>): PdxValue.Block {
+    private fun readSource(path: Path): SourceFile = dependencySnapshots.computeIfAbsent(path) {
+        runCatching { SourceFile(path.toString(), snapshots[path] ?: options.readFile(path)) }
+    }.getOrThrow()
+
+    private fun readObject(file: String, keys: List<KeyId>, at: Location, inputs: MutableSet<Path>): ObjectInput {
+        val path = resolveInputPath(file, at, "&get_object", options.pathAliases)
+        inputs.add(path)
+        val source = try {
+            objectSources.computeIfAbsent(path) {
+                runCatching {
+                    val input = readSource(path)
+                    if (path.toString().endsWith(".efdf", true)) ObjectSource.Efdf(Parser(input).read())
+                    else ObjectSource.Native(liftOriginal(input, options.forceVirtualKeys, options.virtualObjectKeys(path)))
+                }
+            }.getOrThrow()
+        } catch (error: IOException) {
+            at.fail("Cannot read object source '$path': ${error.message}")
+        } catch (error: SecurityException) {
+            at.fail("Cannot access object source '$path': ${error.message}")
+        }
+        val member = when (source) {
+            is ObjectSource.Native -> selectNativeObject(source.block, keys, at)
+            is ObjectSource.Efdf -> selectEfdfObject(source.block, keys, at)
+        }
+        return ObjectInput(path, member)
+    }
+
+    private fun apply(
+        data: DataFile, base: PdxValue.Block?, warnings: MutableSet<Diagnostic>, inputs: MutableSet<Path>,
+    ): PdxValue.Block {
         warnings += data.placementWarnings
         val imports = data.imports.associate { import ->
             if (!identifier.matches(import.id)) import.at.fail("Invalid reference identifier '" + import.id + "'")
             import.id to references.resolve(import)
         }
-        return Evaluator(imports, placeObjects = data.modifier != null, warn = { warnings.add(it) }).build(data.body, base)
+        return Evaluator(imports, placeObjects = data.modifier != null, warn = { warnings.add(it) },
+            readObject = { file, keys, at -> readObject(file, keys, at, inputs) }).build(data.body, base)
     }
 
 }
 
-private fun resolveModifierPath(modifier: Entry.ModifierFile, aliases: Map<String, Path>): Path {
-    if (modifier.path.isBlank()) modifier.at.fail("The modifier file path is empty")
-    val expanded = expandModifierPath(modifier, aliases)
-    val target = try {
-        Path.of(expanded)
-    } catch (_: InvalidPathException) {
-        modifier.at.fail("Invalid modifier file path '$expanded'")
-    }
-    val parent = sourcePath(modifier.at.source.name)?.parent ?: Path.of("").toAbsolutePath()
-    return parent.resolve(target).normalize()
-}
-
-private fun sourcePath(name: String): Path? = try {
-    Path.of(name).toAbsolutePath().normalize()
-} catch (_: InvalidPathException) {
-    null
-}
+private fun resolveModifierPath(modifier: Entry.ModifierFile, aliases: Map<String, Path>): Path =
+    resolveInputPath(modifier.path, modifier.at, "&modifier_file", aliases)
 
 private class ReferenceIndex(
     private val modules: Map<String, Scope>,

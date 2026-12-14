@@ -14,7 +14,7 @@ internal fun orderPlacedObjects(
     val ordered = orderSiblings(block, baseFields)
     val entries = ordered.map { entry ->
         when (entry) {
-            is PdxEntry.Field -> if (entry.key in block.finalDeletes) entry else {
+            is PdxEntry.Field -> if (block.omits(entry.key)) entry else {
                 entry.copy(value = entry.value?.let { orderValue(it, baseFields[entry.key]?.value, keyed = true) })
             }
             is PdxEntry.Item -> entry.copy(value = orderValue(entry.value, null, keyed = false))
@@ -31,13 +31,13 @@ private fun orderValue(value: PdxValue, base: PdxValue?, keyed: Boolean): PdxVal
 
 private fun PdxValue.Block.visibleFields(): Map<KeyId, PdxEntry.Field> = entries.asSequence()
     .filterIsInstance<PdxEntry.Field>()
-    .filter { it.value != null && it.key !in finalDeletes }
+    .filter { it.value != null && !omits(it.key) }
     .associateBy { it.key }
 
 private fun orderSiblings(block: PdxValue.Block, baseFields: Map<KeyId, PdxEntry.Field>): List<PdxEntry> {
     val placed = linkedMapOf<KeyId, ObjectPlacement>()
     for (entry in block.entries) {
-        if (entry !is PdxEntry.Field || entry.key in block.finalDeletes) continue
+        if (entry !is PdxEntry.Field || block.omits(entry.key)) continue
         val position = (entry.value as? PdxValue.Block)?.placement ?: continue
         placed[entry.key] = position
     }
@@ -50,7 +50,7 @@ private fun orderSiblings(block: PdxValue.Block, baseFields: Map<KeyId, PdxEntry
         val anchor = position.anchor
         if (key in baseFields) position.at.fail("Only new objects can use '${position.side.directive}': '$key' already exists")
         if (anchor in block.ambiguousKeys) position.at.fail("Ambiguous insertion anchor '$anchor'; use a disambiguated key from lift")
-        val target = fields[anchor] ?: position.at.fail("Insertion anchor '$anchor' is missing or deleted; use a sibling's complete key")
+        val target = fields[anchor] ?: position.at.fail("Insertion anchor '$anchor' is missing or deleted, or excluded by a keep directive")
         if (target.value !is PdxValue.Block) position.at.fail("Insertion anchor '$anchor' must be an object")
         val group = if (position.side == PlacementSide.BEFORE) before else after
         group.getOrPut(anchor, ::mutableListOf).add(fields.getValue(key))

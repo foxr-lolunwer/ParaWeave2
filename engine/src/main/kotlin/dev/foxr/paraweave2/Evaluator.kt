@@ -12,12 +12,19 @@ internal sealed interface PdxValue {
         val finalUniques: Map<KeyId, Location> = emptyMap(),
         val placement: ObjectPlacement? = null,
         val originalKeys: Map<KeyId, KeyId> = emptyMap(),
+        val finalDeleteNames: Set<String> = emptySet(),
+        val finalKeep: KeepSelection? = null,
     ) : PdxValue {
+        fun omits(key: KeyId): Boolean = key.name in finalDeleteNames || key in finalDeletes ||
+            finalKeep?.let { key !in it.keys && key.name !in it.names } == true
+
         val hasPendingAppends: Boolean = entries.any {
             it is PdxEntry.Field && (it.appendAt != null || (it.value as? Block)?.hasPendingAppends == true)
         }
     }
 }
+
+internal data class KeepSelection(val keys: Set<KeyId>, val names: Set<String>)
 
 internal sealed interface PdxEntry {
     data class Field(
@@ -33,7 +40,7 @@ internal sealed interface PdxEntry {
     data class Item(val value: PdxValue) : PdxEntry
 }
 
-internal class Scope(val parent: Scope?, val definitions: Map<String, Expr>) {
+internal class Scope(val parent: Scope?, val definitions: Map<String, Definition>) {
     fun find(name: String): Scope? {
         var scope: Scope? = this
         while (scope != null) {
@@ -44,12 +51,12 @@ internal class Scope(val parent: Scope?, val definitions: Map<String, Expr>) {
     }
 }
 
-internal fun definitions(block: Expr.Block): Map<String, Expr> {
-    val result = linkedMapOf<String, Expr>()
+internal fun definitions(block: Expr.Block): Map<String, Definition> {
+    val result = linkedMapOf<String, Definition>()
     for (entry in block.entries) {
         if (entry !is Entry.Define) continue
         for ((name, value) in entry.definitions) {
-            if (result.put(name, value) != null) entry.at.fail("Duplicate definition '$name' in the same scope")
+            if (result.put(name, value) != null) value.at.fail("Duplicate definition '$name' in the same scope")
         }
     }
     return result
@@ -65,8 +72,10 @@ internal class Evaluator(
     private val references: Map<String, Scope>,
     private val placeObjects: Boolean,
     private val warn: (Diagnostic) -> Unit,
+    private val readObject: (String, List<KeyId>, Location) -> ObjectInput,
 ) {
     private val activeMacros = mutableSetOf<Pair<Scope, String>>()
+    private val activeObjects = mutableSetOf<Pair<java.nio.file.Path, List<KeyId>>>()
     private var depth = 0
     private var visitedEntries = 0
     private var hasPlacements = false
@@ -89,12 +98,16 @@ internal class Evaluator(
                 is Entry.Bare -> record.add(PdxEntry.Item(evaluate(entry.value, ctx)))
                 is Entry.Use -> expand(entry.value, ctx, record)
                 is Entry.Repeat -> repeat(entry, ctx, record)
+                is Entry.GetObject -> getObject(entry, ctx, record)
                 is Entry.Replace -> record.clear()
                 is Entry.Delete -> entry.keys.forEach {
                     val key = record.canonicalKey(resolveKey(it, ctx))
                     record.requireUnambiguous(key, it.name.at)
                     record.finalDeletes += key
                 }
+                is Entry.DeleteAll -> entry.names.mapTo(record.finalDeleteNames) { resolveName(it, ctx).first }
+                is Entry.Keep -> record.keep(entry.at, keys = entry.keys.map { resolveKey(it, ctx) })
+                is Entry.KeepAll -> record.keep(entry.at, names = entry.names.map { resolveName(it, ctx).first })
                 is Entry.Unique -> entry.keys.forEach {
                     record.markUnique(record.canonicalKey(resolveKey(it, ctx)), it.name.at)
                 }
@@ -107,7 +120,44 @@ internal class Evaluator(
                 is Entry.Import -> entry.at.fail("'&import' is allowed only at the data file root")
                 is Entry.Export -> entry.at.fail("'&export' is allowed only at the reference file root")
                 is Entry.ModifierFile -> entry.at.fail("'&modifier_file' belongs in the data file header")
+                is Entry.Localization, is Entry.OutputName -> entry.at.fail("Output metadata belongs in the data file header")
             }
+        }
+    }
+
+    private fun getObject(entry: Entry.GetObject, context: Context, record: Record) = withinDepth(entry.at) {
+        val file = evaluate(entry.file, context) as? PdxValue.Atom
+        if (file == null || !file.quoted) entry.file.at.fail("'&get_object' requires a quoted file path")
+        val path = entry.path.map { resolveKey(it, context) }
+        val input = readObject(file.text, path, entry.at)
+        val binding = input.file to path
+        if (!activeObjects.add(binding)) entry.at.fail("Cyclic '&get_object' dependency: ${input.file}::${path.joinToString("::")}")
+        try {
+            val member = input.member
+            val sourceQuoted = when (member) {
+                is ObjectMember.Native -> member.field.quoted
+                is ObjectMember.Efdf -> (member.field.key.name as Name.Literal).quoted
+            }
+            val rename = entry.rename
+            val key = record.canonicalKey(rename?.let { resolveKey(it, context) } ?: path.last())
+            val quoted = rename?.let { resolveName(it.name, context).second } ?: sourceQuoted
+            validateName(key.name, quoted, entry.at)
+            record.requireUnambiguous(key, entry.at)
+            val existing = record.field(key)?.value as? PdxValue.Block
+            val selected = when (member) {
+                is ObjectMember.Native -> {
+                    val block = member.field.value as PdxValue.Block
+                    if (existing == null) block else Record(existing, record.deferAppends).apply {
+                        applyResolved(block, entry.at)
+                    }.finish()
+                }
+                is ObjectMember.Efdf -> evaluate(member.field.value, context, existing, record.deferAppends) as? PdxValue.Block
+                    ?: entry.at.fail("Selected member '${path.last()}' is not an object")
+            }
+            val value = entry.overlay?.let { evaluate(it, context, selected, record.deferAppends) } ?: selected
+            record.write(PdxEntry.Field(key, quoted, "=", value))
+        } finally {
+            activeObjects -= binding
         }
     }
 
@@ -224,7 +274,7 @@ internal class Evaluator(
             if (entry !is PdxEntry.Field || entry.key.suffix != null || !identifier.matches(entry.key.name)) {
                 at.fail("Repeat parameters require identifier keys")
             }
-            if (entry.key !in value.finalDeletes) entry.value?.let { result[entry.key.name] = it }
+            if (!value.omits(entry.key)) entry.value?.let { result[entry.key.name] = it }
         }
         return result
     }
@@ -236,15 +286,26 @@ internal class Evaluator(
             caller.references[macro.reference]
                 ?: macro.at.fail("Reference '" + macro.reference + "' was not imported")
         }
-        val body = scope?.definitions?.get(macro.name) ?: macro.at.fail("Unknown definition '" + macro.name + "'")
+        val definition = scope?.definitions?.get(macro.name) ?: macro.at.fail("Unknown definition '" + macro.name + "'")
         val binding = scope to macro.name
         if (binding in activeMacros) macro.at.fail("Recursive definition '" + macro.name + "'")
-        val arguments = macro.arguments.mapValues { (_, expression) -> evaluate(expression, caller) }
+        val unknown = macro.arguments.keys - definition.parameters.keys
+        if (unknown.isNotEmpty()) macro.at.fail("Unknown argument '${unknown.first()}' for '${macro.name}'")
+        val missing = definition.parameters.entries.firstOrNull { (name, parameter) ->
+            parameter.defaultValue == null && name !in macro.arguments
+        }
+        if (missing != null) macro.at.fail("Missing required argument '${missing.key}' for '${macro.name}'")
+        val arguments = macro.arguments.mapValuesTo(linkedMapOf()) { (_, value) -> evaluate(value, caller) }
+        for ((name, parameter) in definition.parameters) {
+            if (name !in arguments) {
+                arguments[name] = evaluate(requireNotNull(parameter.defaultValue), Context(scope, emptyMap()))
+            }
+        }
         activeMacros += binding
         try {
             return run(
-                body,
-                Context(scope, if (macro.reference == null) caller.references else emptyMap(), caller.parameters + arguments),
+                definition.body,
+                Context(scope, if (macro.reference == null) caller.references else emptyMap(), arguments),
             )
         } finally {
             activeMacros -= binding
@@ -301,9 +362,16 @@ internal class Evaluator(
 }
 
 private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
+    private class MutableKeepSelection(base: KeepSelection? = null) {
+        val keys = base?.keys.orEmpty().toMutableSet()
+        val names = base?.names.orEmpty().toMutableSet()
+    }
+
     private val entries = base?.entries.orEmpty().toMutableList()
     private val positions = HashMap<KeyId, Int>()
     val finalDeletes = base?.finalDeletes.orEmpty().toMutableSet()
+    val finalDeleteNames = base?.finalDeleteNames.orEmpty().toMutableSet()
+    private var keepSelection = base?.finalKeep?.let(::MutableKeepSelection)
     private val ambiguousKeys = base?.ambiguousKeys.orEmpty()
     private val finalUniques = base?.finalUniques.orEmpty().toMutableMap()
     private var placement = base?.placement
@@ -321,6 +389,16 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
 
     fun requireUnambiguous(key: KeyId, at: Location) {
         if (key in ambiguousKeys) at.fail("Ambiguous original member '$key'; use a disambiguated key from lift")
+    }
+
+    fun keep(at: Location, keys: Iterable<KeyId> = emptyList(), names: Iterable<String> = emptyList()) {
+        val selection = keepSelection ?: MutableKeepSelection().also { keepSelection = it }
+        for (member in keys) {
+            val key = canonicalKey(member)
+            requireUnambiguous(key, at)
+            selection.keys += key
+        }
+        selection.names += names
     }
 
     fun markUnique(key: KeyId, at: Location) {
@@ -391,6 +469,8 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
             requireUnambiguous(key, at)
             finalDeletes += key
         }
+        finalDeleteNames += record.finalDeleteNames
+        record.finalKeep?.let { keep(at, it.keys, it.names) }
         for ((key, location) in record.finalUniques) markUnique(canonicalKey(key), location)
         record.placement?.let(::place)
     }
@@ -399,12 +479,15 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
         entries.clear()
         positions.clear()
         finalDeletes.clear()
+        finalDeleteNames.clear()
+        keepSelection = null
         finalUniques.clear()
         originalKeys = emptyMap()
     }
 
     fun finish() = PdxValue.Block(
         entries.toList(), finalDeletes.toSet(), ambiguousKeys, finalUniques = finalUniques.toMap(), placement = placement,
-        originalKeys = originalKeys,
+        originalKeys = originalKeys, finalDeleteNames = finalDeleteNames.toSet(),
+        finalKeep = keepSelection?.let { KeepSelection(it.keys.toSet(), it.names.toSet()) },
     )
 }

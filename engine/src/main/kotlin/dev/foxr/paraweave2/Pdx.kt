@@ -128,7 +128,7 @@ private class PdxWriter(private val efdf: Boolean) {
         for (entry in record.entries) {
             val value = when (entry) {
                 is PdxEntry.Field -> {
-                    if (entry.key in record.finalDeletes) continue
+                    if (record.omits(entry.key)) continue
                     val current = entry.value ?: continue
                     val uniqueAt = record.finalUniques[entry.key]
                     if (uniqueAt == null) current else unique(current, entry.key, uniqueAt)
@@ -173,7 +173,7 @@ private class PdxWriter(private val efdf: Boolean) {
             is PdxValue.Block -> {
                 output.append('{')
                 if (value.entries.any {
-                        it is PdxEntry.Item || it is PdxEntry.Field && it.value != null && it.key !in value.finalDeletes
+                        it is PdxEntry.Item || it is PdxEntry.Field && it.value != null && !value.omits(it.key)
                     }
                 ) {
                     output.append('\n')
@@ -220,7 +220,7 @@ private fun isEfdfWord(text: String): Boolean =
     isNativeWord(text) && text.none { it in "'@&\$[],()" } &&
         !text.startsWith(':') && !text.endsWith(':') && "::" !in text && text != "|"
 
-private fun StringBuilder.appendQuoted(text: String, delimiter: Char) {
+internal fun StringBuilder.appendQuoted(text: String, delimiter: Char) {
     append(delimiter)
     for (char in text) {
         when (char) {

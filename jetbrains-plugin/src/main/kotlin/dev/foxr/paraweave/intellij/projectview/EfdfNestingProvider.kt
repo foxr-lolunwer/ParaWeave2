@@ -7,10 +7,14 @@ import com.intellij.ide.projectView.impl.nodes.FileNodeWithNestedFileNodes
 import com.intellij.ide.projectView.impl.nodes.PsiFileNode
 import com.intellij.ide.util.treeView.AbstractTreeNode
 import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import dev.foxr.paraweave.intellij.preview.canCompilePath
-import dev.foxr.paraweave.intellij.preview.compiledOutputName
 import dev.foxr.paraweave.intellij.preview.isReferenceOrConfigurationName
+import dev.foxr.paraweave2.ParaWeaveEngine
+import dev.foxr.paraweave2.SourceFile
+import java.io.IOException
 
 class EfdfNestingProvider : TreeStructureProvider, DumbAware {
     override fun modify(
@@ -27,10 +31,14 @@ class EfdfNestingProvider : TreeStructureProvider, DumbAware {
         val outputs = mutableMapOf<PsiFileNode, PsiFileNode>()
         for ((file, node) in files) {
             if (!canCompilePath(file.name)) continue
-            val outputFile = file.parent?.findChild(compiledOutputName(file.name)) ?: continue
+            val name = outputName(file) ?: continue
+            val outputFile = file.parent?.findChild(name) ?: continue
+            if (outputFile == file) continue
             val outputNode = files[outputFile] ?: continue
             outputs[node] = outputNode
         }
+        val shared = outputs.values.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+        outputs.values.removeAll(shared)
         if (outputs.isEmpty()) return children
 
         fun nest(source: PsiFileNode): PsiFileNode {
@@ -42,6 +50,14 @@ class EfdfNestingProvider : TreeStructureProvider, DumbAware {
         return children.filterNot { it in nested }.map { node ->
             if (node is PsiFileNode) nest(node) else node
         }
+    }
+
+    private fun outputName(file: VirtualFile): String? = try {
+        val text = FileDocumentManager.getInstance().getCachedDocument(file)?.immutableCharSequence?.toString()
+            ?: VfsUtilCore.loadText(file)
+        ParaWeaveEngine.readOutputFile(SourceFile(file.path, text)).name
+    } catch (_: IOException) {
+        null
     }
 }
 

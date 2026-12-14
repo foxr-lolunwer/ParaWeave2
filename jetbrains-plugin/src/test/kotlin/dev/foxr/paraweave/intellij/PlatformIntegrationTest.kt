@@ -16,7 +16,16 @@ import com.intellij.ide.projectView.impl.nodes.PsiDirectoryNode
 import com.intellij.ide.projectView.impl.nodes.PsiFileNode
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.psi.PsiManager
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.searches.ReferencesSearch
+import com.intellij.lang.parameterInfo.CreateParameterInfoContext
+import com.intellij.lang.parameterInfo.LanguageParameterInfo
+import dev.foxr.paraweave.intellij.insight.EfdfDeclaration
+import dev.foxr.paraweave.intellij.insight.EfdfMacroParameterInfo
+import dev.foxr.paraweave.intellij.insight.MacroSymbol
+import java.lang.reflect.Proxy
 import com.intellij.psi.codeStyle.CodeStyleManager
+import com.intellij.testFramework.PsiTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -28,6 +37,7 @@ import com.intellij.openapi.vfs.WritingAccessProvider
 import com.intellij.util.IncorrectOperationException
 import dev.foxr.paraweave.intellij.editor.EfdfCommenter
 import dev.foxr.paraweave.intellij.lang.EfdfFile
+import dev.foxr.paraweave.intellij.lang.EfdfLanguage
 import dev.foxr.paraweave.intellij.preview.CompilationFiles
 import dev.foxr.paraweave.intellij.preview.CompilationOutput
 import dev.foxr.paraweave.intellij.preview.EditorPreviews
@@ -60,6 +70,101 @@ import javax.swing.JTextArea
 import javax.swing.ScrollPaneConstants
 
 class PlatformIntegrationTest : BasePlatformTestCase() {
+    fun testSignedMacrosResolveAndFindUsagesAcrossEnabledReferences() {
+        val directory = Files.createTempDirectory("paraweave-signed-references-")
+        val settings = project.service<ReferenceSettings>()
+        val previous = settings.snapshot()
+        val folder = requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(directory))
+        try {
+            PsiTestUtil.addContentRoot(module, folder)
+            fun file(name: String, contents: String): EfdfFile {
+                val path = Files.writeString(directory.resolve(name), contents)
+                val virtualFile = requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
+                return requireNotNull(PsiManager.getInstance(project).findFile(virtualFile) as? EfdfFile)
+            }
+            val reference = file("ship.ref.efdf", """
+                &export = "ships"
+                &define = {
+                    build(id, cost = 7) = { name = f"Ship ${'$'}{id}" price = ${'$'}{cost} }
+                }
+            """.trimIndent())
+            val source = file("main.txt.efdf", """
+                &import = ["\u0073hips"]
+                ship = @ships::build(id = scout)
+                unrelated = { &define = { build() = 3 } value = @build }
+            """.trimIndent())
+            settings.replace(listOf(ReferenceSetting(reference.virtualFile.path)))
+            myFixture.configureFromExistingVirtualFile(source.virtualFile)
+
+            val call = source.text.indexOf("::build") + 2
+            val declaration = source.findReferenceAt(call)?.resolve() as? EfdfDeclaration
+            assertNotNull("The configured reference must resolve back to its PSI declaration", declaration)
+            assertEquals("build", declaration!!.name)
+            assertEquals(reference, declaration.containingFile)
+
+            val searchScope = GlobalSearchScope.projectScope(project)
+            val macroUsages = ReferencesSearch.search(declaration, searchScope).findAll()
+            assertEquals(listOf("build"), macroUsages.map { it.rangeInElement.substring(it.element.text) })
+
+            val argument = source.findReferenceAt(source.text.indexOf("id = scout"))
+            val parameter = argument?.resolve() as? EfdfDeclaration
+            assertEquals("id", parameter?.name)
+            assertEquals(reference, parameter?.containingFile)
+            val parameterUsages = ReferencesSearch.search(requireNotNull(parameter), searchScope).findAll()
+            assertEquals(setOf("Ship ${'$'}{id}", "id"), parameterUsages.map {
+                if (it.element.text.startsWith("f\"")) it.element.text.drop(2).dropLast(1) else it.element.text
+            }.toSet())
+
+            val local = source.findReferenceAt(source.text.indexOf("@build") + 1)?.resolve()
+            assertEquals(source, local?.containingFile)
+            settings.replace(listOf(ReferenceSetting(reference.virtualFile.path, false)))
+            assertNull(source.findReferenceAt(call)?.resolve())
+        } finally {
+            settings.replace(previous)
+            FileUtil.delete(directory.toFile())
+        }
+    }
+
+    fun testSignedMacroParameterInfoAndNameCompletion() {
+        val file = myFixture.configureByText("ship.txt.efdf", """
+            &define = { build(id, cost = 7) = { name = ${'$'}{id} price = ${'$'}{cost} } }
+            ship = @build(id = scout, co<caret>)
+        """.trimIndent())
+        var shown: MacroSymbol? = null
+        val handler = LanguageParameterInfo.INSTANCE.allForLanguage(EfdfLanguage).filterIsInstance<EfdfMacroParameterInfo>().single()
+        val context = Proxy.newProxyInstance(
+            CreateParameterInfoContext::class.java.classLoader,
+            arrayOf(CreateParameterInfoContext::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getFile" -> file
+                "getOffset" -> myFixture.caretOffset
+                "setItemsToShow" -> { shown = (args[0] as Array<*>).single() as MacroSymbol; null }
+                else -> error("Unexpected parameter info operation: ${method.name}")
+            }
+        } as CreateParameterInfoContext
+        assertNotNull(handler.findElementForParameterInfo(context))
+        assertEquals(listOf("id", "cost = 7"), shown?.parameters?.map { it.label })
+
+        myFixture.completeBasic()
+        assertEquals("ship = @build(id = scout, cost = )", myFixture.editor.document.text.substringAfterLast('\n'))
+    }
+
+    fun testRepeatIndexShadowsTheSameNamedFormalOnlyInItsTemplate() {
+        val file = myFixture.configureByText("items.txt.efdf", """
+            &define = {
+                build(index) = {
+                    value = ${'$'}{index}
+                    &repeat = { items = [{ id = a }] template = { item = ${'$'}{index} } }
+                }
+            }
+        """.trimIndent())
+        val outside = file.text.indexOf("index", file.text.indexOf("value ="))
+        val inside = file.text.indexOf("index", file.text.indexOf("item ="))
+        assertEquals("index", (file.findReferenceAt(outside)?.resolve() as? EfdfDeclaration)?.name)
+        assertNull(file.findReferenceAt(inside)?.resolve())
+    }
+
     fun testSmartBackspaceSeparatesIndentedEfdfEntries() {
         val settings = CodeInsightSettings.getInstance()
         val previousMode = settings.backspaceMode
@@ -153,7 +258,7 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
     fun testDiscardedSyntaxAndReferenceDiagnostics() {
         myFixture.configureByText("fleet.txt.efdf", "&flag = { enabled = yes }")
         assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any { it.description?.contains("Unknown directive") == true })
-        myFixture.configureByText("fleet.ref.efdf", "&export = \"fleet\" &define = { names = [\"One\"] }")
+        myFixture.configureByText("fleet.ref.efdf", "&export = \"fleet\" &define = { names() = [\"One\"] }")
         assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
     }
 
@@ -196,7 +301,7 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
         val current = root.resolve("overlay.txt.efdf")
         val files = CompilationFiles(root, mapOf(
             base to "fleet = { x = 1 y = 20 }",
-            reference to "&export = \"fleet\" &define = { width = 40 }",
+            reference to "&export = \"fleet\" &define = { width() = 40 }",
             current to """
                 &modifier_file = "base.txt"
                 &import = ["fleet"]
@@ -231,6 +336,45 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
 
         myFixture.configureByText("overlay.gui.efdf", "&modifier_file = \"original.gui\"\n$body")
         assertEmpty(myFixture.doHighlighting(HighlightSeverity.WARNING))
+    }
+
+    fun testDeleteAllCompletesAndRejectsAVirtualSuffix() {
+        myFixture.configureByText("tech.txt.efdf", "tech = { &delete_a<caret> }")
+        myFixture.completeBasic()
+        assertTrue("&delete_all" in myFixture.editor.document.text)
+
+        myFixture.configureByText("tech.txt.efdf", "tech = { &delete_all = [path] }")
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+        myFixture.configureByText("tech.txt.efdf", "tech = { &delete_all = [path%3] }")
+        assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any {
+            it.description == "'&delete_all' expects a key name without a virtual suffix"
+        })
+    }
+
+    fun testKeepDirectivesCompleteAndKeepAllRejectsAVirtualSuffix() {
+        myFixture.configureByText("tech.txt.efdf", "tech = { &kee<caret> }")
+        myFixture.completeBasic()
+        assertContainsElements(myFixture.lookupElementStrings.orEmpty(), "keep", "keep_all")
+
+        myFixture.configureByText("tech.txt.efdf", "tech = { &keep = [path%3] &keep_all = [folder] }")
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+        myFixture.configureByText("tech.txt.efdf", "tech = { &keep_all = [path%3] }")
+        assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any {
+            it.description == "'&keep_all' expects a key name without a virtual suffix"
+        })
+    }
+
+    fun testLocalizationMetadataAndGetObjectCompleteInTheirContexts() {
+        myFixture.configureByText("brief.yml.efdf", "&lo<caret>")
+        myFixture.completeBasic()
+        assertTrue("&loc" in myFixture.editor.document.text)
+        myFixture.configureByText("tech.txt.efdf", "tech = { &get_o<caret> }")
+        myFixture.completeBasic()
+        assertTrue("&get_object" in myFixture.editor.document.text)
+        myFixture.configureByText("brief.yml.efdf", "&loc = \"english\" &output_name = \"renamed\" TEXT = \"sample\"")
+        assertEmpty(myFixture.doHighlighting(HighlightSeverity.ERROR))
+        myFixture.configureByText("invalid.yml.efdf", "TEXT = \"sample\"")
+        assertTrue(myFixture.doHighlighting(HighlightSeverity.ERROR).any { it.description?.contains("requires '&loc'") == true })
     }
 
     fun testRepeatableObjectWeakWarningsOnlyMarkDeclarations() {
@@ -571,7 +715,15 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
                 "references.ref.efdf", "references.ref.efdf.efdf", "references.ref",
                 "workspace.paths.efdf", "workspace.paths",
                 "example.mod.efdf", "example.mod", "missing.txt.efdf", "other/missing.txt",
-            ).map { Files.writeString(directory.resolve(it), "") }
+                "locale.yml.efdf", "renamed_l_simp_chinese.yml", "old.name.gui.efdf", "renamed.gui",
+            ).map { name ->
+                val contents = when (name) {
+                    "locale.yml.efdf" -> "&loc = \"simp_chinese\" &output_name = \"renamed\""
+                    "old.name.gui.efdf" -> "&output_name = \"renamed\""
+                    else -> ""
+                }
+                Files.writeString(directory.resolve(name), contents)
+            }
             val fileSystem = LocalFileSystem.getInstance()
             val psi = PsiManager.getInstance(project)
             val settings = object : ProjectViewSettings {}
@@ -588,7 +740,7 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
                 setOf(
                     "fleet.gui.efdf.efdf", "plain.efdf", "references.ref.efdf", "references.ref.efdf.efdf",
                     "references.ref", "workspace.paths.efdf", "workspace.paths", "example.mod.efdf",
-                    "example.mod", "missing.txt.efdf", "missing.txt",
+                    "example.mod", "missing.txt.efdf", "missing.txt", "locale.yml.efdf", "old.name.gui.efdf",
                 ),
                 result.keys,
             )
@@ -601,6 +753,8 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
             assertTrue(top.contains(requireNotNull(output.virtualFile)))
             val plainOutput = result.getValue("plain.efdf").children.filterIsInstance<PsiFileNode>().single()
             assertEquals("plain", plainOutput.virtualFile?.name)
+            assertEquals("renamed_l_simp_chinese.yml", result.getValue("locale.yml.efdf").children.filterIsInstance<PsiFileNode>().single().virtualFile?.name)
+            assertEquals("renamed.gui", result.getValue("old.name.gui.efdf").children.filterIsInstance<PsiFileNode>().single().virtualFile?.name)
 
             val nestingDisabled = object : ProjectViewSettings {
                 override fun isUseFileNestingRules() = false

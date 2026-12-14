@@ -22,10 +22,11 @@ private fun inspectObjectValues(value: Expr, keys: Set<String>, diagnostics: Mut
                     }
                     inspectObjectValues(entry.value, keys, diagnostics)
                 }
-                is Entry.Define -> entry.definitions.values.forEach { inspectObjectValues(it, keys, diagnostics) }
+                is Entry.Define -> entry.definitions.values.forEach { inspectObjectValues(it.body, keys, diagnostics) }
                 is Entry.Use -> inspectObjectValues(entry.value, keys, diagnostics)
                 is Entry.Bare -> inspectObjectValues(entry.value, keys, diagnostics)
                 is Entry.Repeat -> inspectObjectValues(entry.template, keys, diagnostics)
+                is Entry.GetObject -> entry.overlay?.let { inspectObjectValues(it, keys, diagnostics) }
                 else -> Unit
             }
         }

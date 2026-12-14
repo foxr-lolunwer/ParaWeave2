@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [EFDF Wiki (Chinese)](https://github.com/foxr-lolunwer/ParaWeave2/wiki)
 
-ParaWeave2 is a Kotlin/JVM toolchain for EFDF, a data language for Paradox game mods. It compiles EFDF templates and partial overrides into PDX text and converts existing PDX files into EFDF through an operation called lifting.
+ParaWeave2 is a Kotlin/JVM toolchain for EFDF, a data language for Paradox game mods. It compiles EFDF into PDX text or HOI4 localization YML and converts existing PDX files into EFDF through an operation called lifting.
 
 > **Early development.** EFDF is experimental and is unsuitable for immediate use in active mod projects. Expect changes to the syntax and tooling.
 
@@ -35,6 +35,8 @@ Use `paraweave --help` for the full list of options. Kotlin and Java callers can
 ## Build the JetBrains plugin
 
 Run `:jetbrains-plugin:buildPlugin` with the Gradle wrapper. The task builds an installation ZIP in `jetbrains-plugin/build/distributions/`. Install it from disk in the IDE's plugin settings and open the **ParaWeave** tool window. You can pass `-PparaweaveIdePath=<path>` to build against a local IDE installation. The plugin declares compatibility with IntelliJ Platform builds `252` through `262.*`.
+
+Compiled and lifted-base previews open in read-only editor tabs. The tool window displays diagnostics. [Preview and base file workflow (Chinese)](docs/EFDF.md#jetbrains-插件)
 
 ## Documentation
 

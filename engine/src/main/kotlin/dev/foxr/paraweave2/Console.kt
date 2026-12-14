@@ -66,7 +66,7 @@ private object Console {
             System.out.flush()
         } else {
             require(options.output.toAbsolutePath().normalize() !in result.modifierInputs) {
-                "The output would overwrite a modifier input: " + options.output
+                "The output would overwrite a source input: " + options.output
             }
             publish(options.output, text)
         }
@@ -78,29 +78,25 @@ private object Console {
         val output = requireNotNull(options.output) { "Provide an output directory with '--output'" }
         val inputs = options.inputs.filterNot { ParaWeaveEngine.isConfigurationFile(it.fileName.toString()) }
         val root = options.root?.toAbsolutePath()?.normalize()
-        val outputs = inputs.map { path ->
+        val relatives = inputs.map { path ->
             val name = path.fileName.toString()
             require(name.length > 5 && name.endsWith(".efdf", ignoreCase = true)) {
                 "An input must end in .efdf: $path"
             }
-            val relative = if (root == null) {
+            if (root == null) {
                 path.fileName
             } else {
                 val absolute = path.toAbsolutePath().normalize()
                 require(absolute.startsWith(root)) { "Input is outside '--root': $path" }
                 root.relativize(absolute)
             }
-            output.resolve(relative.resolveSibling(name.dropLast(5))).normalize()
-        }
-        require(outputs.map { it.toAbsolutePath().toString().lowercase(Locale.ROOT) }.distinct().size == outputs.size) {
-            "Multiple inputs map to the same output path. Use '--root' to preserve source subdirectories."
         }
 
         val readable = mutableListOf<Pair<SourceFile, Path>>()
         var failed = false
         for ((index, path) in inputs.withIndex()) {
             try {
-                readable += read(path) to outputs[index]
+                readable += read(path) to relatives[index]
             } catch (error: IOException) {
                 failed = true
                 System.err.println(path.toString() + ": " + error.message)
@@ -115,6 +111,13 @@ private object Console {
         )
         result.referenceDiagnostics.forEach(::printDiagnostic)
         failed = failed || result.referenceDiagnostics.isNotEmpty()
+        val destinations = result.files.mapIndexed { index, file ->
+            file.outputName?.let { output.resolve(readable[index].second.resolveSibling(it)).normalize() }
+        }
+        val outputPaths = destinations.filterNotNull().map { it.toAbsolutePath().toString().lowercase(Locale.ROOT) }
+        require(outputPaths.distinct().size == outputPaths.size) {
+            "Multiple inputs map to the same output path. Use distinct output names or '--root' to preserve source subdirectories."
+        }
         val modifierInputs = result.files.flatMapTo(hashSetOf()) { it.modifierInputs }
         for ((index, file) in result.files.withIndex()) {
             file.diagnostics.forEach(::printDiagnostic)
@@ -122,10 +125,10 @@ private object Console {
             if (text == null) {
                 failed = true
             } else {
-                val destination = readable[index].second
+                val destination = requireNotNull(destinations[index])
                 if (destination.toAbsolutePath().normalize() in modifierInputs) {
                     failed = true
-                    System.err.println("The output would overwrite a modifier input: $destination")
+                    System.err.println("The output would overwrite a source input: $destination")
                     continue
                 }
                 try {

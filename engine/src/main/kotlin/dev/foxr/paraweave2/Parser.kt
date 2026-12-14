@@ -10,6 +10,7 @@ internal class Parser(
     private var current = lexer.next()
     private var previousEnd = 0
     private var depth = 0
+    private var definitionDepth = 0
     private val placements = mutableListOf<Entry.Place>()
 
     fun inactivePlacementWarnings(): List<Diagnostic> = placements.map(Entry.Place::inactiveWarning)
@@ -20,17 +21,18 @@ internal class Parser(
         return block
     }
 
-    fun readModifierHeader(): Entry.ModifierFile? {
+    fun readModifierHeader(): Entry.ModifierFile? = readHeader(stopAtModifier = true).filterIsInstance<Entry.ModifierFile>().firstOrNull()
+
+    fun readHeader(stopAtModifier: Boolean = false): List<Entry> {
         if (current.kind == Kind.OPEN) take()
         depth = 1
-        while (current.kind == Kind.DIRECTIVE) {
-            when (current.text) {
-                "modifier_file" -> return instruction() as Entry.ModifierFile
-                "import", "define" -> instruction()
-                else -> return null
-            }
+        val header = mutableListOf<Entry>()
+        while (current.kind == Kind.DIRECTIVE && current.text in headerDirectives) {
+            val entry = instruction()
+            header += entry
+            if (stopAtModifier && entry is Entry.ModifierFile) break
         }
-        return null
+        return header
     }
 
     fun readCollectionDefault(): Pair<Expr, Int> {
@@ -166,13 +168,7 @@ internal class Parser(
         val start = at(token)
         assignment(allowColon = true)
         return when (token.text) {
-            "define" -> {
-                val definitions = fieldBlock()
-                for (key in definitions.keys) {
-                    if (!identifier.matches(key)) start.fail("Invalid definition name '$key'")
-                }
-                Entry.Define(definitions, start)
-            }
+            "define" -> Entry.Define(definitionBlock(), start)
             "use" -> Entry.Use(value(), start)
             "bare" -> Entry.Bare(value(), start)
             "repeat" -> {
@@ -191,6 +187,17 @@ internal class Parser(
                 Entry.Replace(start)
             }
             "delete" -> Entry.Delete(list(::key), start)
+            "keep" -> Entry.Keep(list(::key), start)
+            "delete_all", "keep_all" -> {
+                val names = list {
+                    val name = name()
+                    if (current.kind == Kind.PERCENT) {
+                        here().fail("'&${token.text}' expects a key name without a virtual suffix")
+                    }
+                    name
+                }
+                if (token.text == "delete_all") Entry.DeleteAll(names, start) else Entry.KeepAll(names, start)
+            }
             "unique" -> Entry.Unique(list(::key), start)
             "before", "after" -> {
                 if (depth == 1) start.fail("'&${token.text}' belongs inside a keyed object")
@@ -206,8 +213,92 @@ internal class Parser(
                 if (depth != 1) start.fail("'&modifier_file' belongs in the data file header")
                 Entry.ModifierFile(readString("quoted modifier file path").text, start)
             }
+            "loc", "output_name" -> {
+                if (depth != 1) start.fail("'&${token.text}' belongs in the data file header")
+                val value = readString("quoted value for '&${token.text}'").text
+                if (token.text == "loc") Entry.Localization(value, start) else Entry.OutputName(value, start)
+            }
+            "get_object" -> getObject(start)
             else -> start.fail("Unknown directive '&" + token.text + "'")
         }
+    }
+
+    private fun definitionBlock(): Map<String, Definition> {
+        val start = at(expect(Kind.OPEN, "'{' after '&define'"))
+        if (++depth > 160) start.fail("Block nesting limit exceeded")
+        val definitions = linkedMapOf<String, Definition>()
+        while (current.kind != Kind.CLOSE) {
+            val at = here()
+            val name = readIdentifier("definition name")
+            expect(Kind.PAREN, "a parameter signature '(...)' after '$name'")
+            val parameters = linkedMapOf<String, FormalParameter>()
+            while (current.kind != Kind.END_PAREN) {
+                val argAt = here()
+                val parameter = readIdentifier("parameter name")
+                val default = if (current.kind == Kind.OPERATOR && current.text == "=") {
+                    take()
+                    value().also { if (!it.isLiteralDefault()) it.at.fail("A signature default must be a literal value") }
+                } else null
+                if (parameters.put(parameter, FormalParameter(default)) != null) argAt.fail("Duplicate parameter '$parameter'")
+                if (current.kind != Kind.END_PAREN) expect(Kind.COMMA, "',' or ')' in the parameter signature")
+            }
+            take()
+            assignment(allowColon = false)
+            definitionDepth++
+            val body = try {
+                value()
+            } finally {
+                definitionDepth--
+            }
+            if (definitions.put(name, Definition(parameters, body, at)) != null) at.fail("Duplicate definition '$name' in the same scope")
+            requireWhitespace(Kind.CLOSE)
+        }
+        take()
+        depth--
+        return definitions
+    }
+
+    private fun Expr.isLiteralDefault(): Boolean = when (this) {
+        is Expr.Atom -> name is Name.Literal
+        is Expr.Array -> items.all { it.isLiteralDefault() }
+        is Expr.Block -> entries.all {
+            it is Entry.Field && it.operator == "=" && it.key.name is Name.Literal &&
+                (it.key.suffix == null || it.key.suffix is Name.Literal) && it.value.isLiteralDefault()
+        }
+        else -> false
+    }
+
+    private fun getObject(at: Location): Entry.GetObject {
+        expect(Kind.OPEN, "'{' after '&get_object'")
+        if (++depth > 160) at.fail("Block nesting limit exceeded")
+        val seen = hashSetOf<String>()
+        var file: Expr? = null
+        var path: List<Key>? = null
+        var rename: Key? = null
+        var overlay: Expr.Block? = null
+        while (current.kind != Kind.CLOSE) {
+            val fieldAt = here()
+            val field = readIdentifier("get_object field name")
+            if (!seen.add(field)) fieldAt.fail("Duplicate get_object field '$field'")
+            assignment(allowColon = false)
+            when (field) {
+                "file" -> file = value()
+                "path" -> path = buildList {
+                    add(key())
+                    while (accept(Kind.QUALIFY)) add(key())
+                }
+                "rename" -> rename = key()
+                "with" -> overlay = block()
+                else -> fieldAt.fail("Unknown get_object field '$field'")
+            }
+            requireWhitespace(Kind.CLOSE)
+        }
+        take()
+        depth--
+        return Entry.GetObject(
+            file ?: at.fail("'&get_object' requires a 'file' field"),
+            path ?: at.fail("'&get_object' requires a 'path' field"), rename, overlay, at,
+        )
     }
 
     private fun fieldBlock(): Map<String, Expr> {
@@ -327,7 +418,7 @@ internal class Parser(
                 format[index] == '$' && format.getOrNull(index + 1) == '{' -> {
                     val parameter = parameterLexer.parameter(index, allowCollection = false)
                     flush()
-                    parts += requireNotNull(parameter.parameter)
+                    parts += requireNotNull(parameter.parameter).also(::checkParameterReference)
                     index = parameter.end - 1
                 }
                 else -> text.append(format[index])
@@ -354,12 +445,20 @@ internal class Parser(
 
     private fun take(): Token {
         val token = current
+        token.parameter?.let(::checkParameterReference)
         previousEnd = token.end
         current = lexer.next()
         return token
     }
 
+    private fun checkParameterReference(parameter: FormatPart.Parameter) {
+        if (definitionDepth > 0 && parameter.defaultValue != null) {
+            parameter.at.fail("Declare parameter defaults in the '&define' signature")
+        }
+    }
+
     private companion object {
+        val headerDirectives = setOf("import", "define", "modifier_file", "loc", "output_name")
         val literalKinds = setOf(Kind.WORD, Kind.BARE_STRING, Kind.QUOTED, Kind.FORMAT_BARE, Kind.FORMAT_QUOTED)
     }
 }

@@ -1,17 +1,39 @@
 # EFDF 语法参考
 
-本文以 ParaWeaveEngine 2.9.0 为准。EFDF 将 PDX 数据、模板和局部覆盖写在同一种语法中。
+本文以 ParaWeaveEngine 2.13.0 为准。EFDF 用同一种语法编写 PDX 数据、HOI4 本地化、模板和局部覆盖。
 
 ## 文件类型
 
 | 文件名示例 | 用途 |
 | --- | --- |
-| `fleet.txt.efdf`、`main.gui.efdf`、`models.gfx.efdf` | 编译成 PDX。批量编译时去掉最后的 `.efdf`，保留其余文件名。 |
+| `fleet.txt.efdf`、`main.gui.efdf`、`models.gfx.efdf` | 编译成 PDX。默认产物名去掉最后的 `.efdf`。 |
+| `fleet.yml.efdf` | 编译成 HOI4 本地化 YML。用 `&loc` 指定语言。 |
 | `fleet.ref.efdf` | 引用文件，导出供数据文件调用的定义。 |
 | `local.paths.efdf` | 路径表，维护别称与本机绝对目录的对应关系。 |
 | `fleet.mod.efdf` | 模组信息清单。各字段及写法见 [模组信息模板](../xxx.mod.efdf)。 |
 
 引用文件和两类配置文件各自作为编译输入或元数据使用。它们本身没有 PDX 产物。模组清单用于记录信息，编译器只读取显式传入的路径表与引用文件来解析相应引用。
+
+## HOI4 本地化和输出命名
+
+`.yml.efdf` 用 EFDF 的 `键 = "文本"` 写本地化。语言由文件头的 `&loc` 指定，源文件名省略 `_l_语言`。例如，将下面的内容保存为 `frontier.yml.efdf`：
+
+~~~efdf
+&loc = "simp_chinese"
+&output_name = "flte_frontier"
+
+FLTE_TITLE = "前沿科技"
+&repeat = {
+    items = [{ id = naval label = "海军" }]
+    template = { FLTE_${id}_TITLE = ${label} }
+}
+~~~
+
+默认名称是 `frontier_l_simp_chinese.yml`。示例指定了 `&output_name`，产物为 `flte_frontier_l_simp_chinese.yml`，语言头是 `l_simp_chinese:`，编码为带 BOM 的 UTF-8。这个文件类型的输入语法仍是 EFDF，产物格式限于 HOI4 本地化 YML。
+
+现有 EFDF 指令可用于展开和筛选，模板的中间数据可以是对象或数组。最终产物只接受顶层的 `键 = "文本"` 条目。若移除虚拟后缀后得到两个同名条目，编译报错。
+
+`&output_name` 也可用于普通 EFDF，放在文件头，值只写基本名。扩展名继续由源文件类型决定，例如 `main.gui.efdf` 加上 `&output_name = "fleet_ui"` 后生成 `fleet_ui.gui`。命令行单文件的显式 `-o` 可以指定完整目标路径，批量编译的 `-o` 指定产物目录。
 
 ## 对象、值和注释
 
@@ -65,19 +87,17 @@ year%end < 1946
 
 ## 定义、引用和参数
 
-`&define` 在当前对象内定义常量或模板。定义在该对象及其子对象可见，内层同名定义优先，同一作用域内重复定义会报错。宏在定义处的作用域解析其他定义。
+`&define` 在当前对象内定义常量或模板，每个定义都写签名。无参数的定义也写 `name()`。定义在该对象及其子对象可见，内层同名定义优先，同一作用域内重复定义会报错。宏在定义处的作用域查找其他定义。
 
-- `@name` 读取本文件作用域内的定义。`@文件标识::name` 读取显式导入的定义。
-- `@entry(id = scout, cost = 8)` 用命名实参调用模板。调用括号紧跟宏名，实参之间用逗号，可写尾逗号。显式实参覆盖调用处继承的同名参数。
-- 独立的 `${name}` 保留值类型和引号属性，可传递对象或数组。嵌在裸键名、虚拟后缀、裸值或格式字符串中时，参数必须是标量。
-- 用 `${amount = 'low'}` 为这一处参数指定默认值。只有当前参数作用域缺少 `amount` 时才使用它。没有默认值的缺失参数会报错。标量默认值可以是数字、单引号裸词或双引号字符串，例如 `${tier = 1}` 和 `${label = "Low tier"}`。独立使用时保留默认值的引号属性，拼接时使用标量文本。
-- 独立参数可以用 `[]` 数组字面量作默认值。数组可以为空，也可以包含字面数组或对象。例如 `${dependencies = []}` 和 `${dependencies = [{ tech = required_tech }]}`。显式传入的空数组优先于默认值。
-- `f"…"` 和 `f'…'` 解析参数插值。前者输出带引号的字符串，后者输出一个裸词。在格式串中用 `$$` 表示字面的 `$`。默认文本可使用与格式串不同的引号，例如 `f"Tier: ${amount = 'low'}"`。使用与外层相同的引号时，以反斜杠转义内层引号。
-- 参数名和宏名使用由 ASCII 字母、数字和下划线组成的标识符，第一个字符为字母或下划线。插值后的键名和虚拟后缀分别作为完整文本使用。
+- `name(id, cost = 8, roles = []) = 值` 声明一个必填参数 `id` 和两个有默认值的参数 `cost`、`roles`。签名里的参数以逗号分隔，可写尾逗号。默认值可以是标量、字面数组或字面对象，也可以为空数组或空对象。定义体中的 `${参数名}` 引用该值，默认值统一写在签名中。
+- `@name(id = scout)` 按名称传入实参。调用括号紧跟宏名，实参用逗号分隔，可写尾逗号。缺少必填参数、传入未知参数或重复传同一个参数都会报错。只在省略实参时使用默认值，显式传入的空数组、空对象或空字符串均有效。没有实参时也可写 `@name`。
+- 宏只接收本次调用的实参与签名默认值。调用另一个宏时，用 `@other(id = ${id})` 显式传递变量。`&repeat` 的 `template` 调用宏时遵循相同规则。
+- 独立的 `${name}` 保留标量、数组或对象的值类型和引号属性。嵌在裸键、虚拟后缀、裸值或格式字符串中时，参数必须是标量。`f"…"` 输出带引号的字符串，`f'…'` 输出裸词。格式串中用 `$$` 表示字面的 `$`。
+- 宏名和形参名使用 ASCII 字母、数字和下划线，第一个字符为字母或下划线。插值后的键名和虚拟后缀分别作为完整文本使用。`&define` 之外的参数位置仍可写局部默认值，如独立的 `${rows = []}`。
 
 ~~~efdf
 &define = {
-    build_entry = {
+    build_entry(id, cost = 8, roles = (escort patrol)) = {
         ${id}_entry = {
             label = f"Ship ${id}"
             cost = ${cost}
@@ -85,10 +105,10 @@ year%end < 1946
         }
     }
 }
-&use = @build_entry(id = scout, cost = 8, roles = (escort patrol))
+&use = @build_entry(id = scout)
 ~~~
 
-`&use` 把对象或者对象数组的成员展开到当前对象。单独将一个宏写在普通字段右侧时，求值结果作为该字段的值。
+`@name` 读取本文件作用域内的定义，`@文件标识::name` 读取显式导入的定义。`&use` 把对象或对象数组展开到当前对象。把宏调用写在普通字段右侧时，求值结果作为该字段的值。
 
 ### 引用文件
 
@@ -98,7 +118,7 @@ year%end < 1946
 
 ~~~efdf
 &export = "fleet_templates"
-&define = { default_speed = 15 }
+&define = { default_speed() = 15 }
 ~~~
 
 `fleet.txt.efdf` 使用限定引用。
@@ -129,27 +149,70 @@ fleet = {
 
 这个例子依次生成 `scout` 和 `escort`。`template` 直接写成数组时，编译器对数组里的每项模板依次遍历全部 `items`。
 
+每轮展开仍按完整键递归合并对象。要生成多个同级 `folder_tabs`，给模板里的 `folder_tabs` 本身写 `folder_tabs%${index}` 或使用唯一的业务标识作后缀。只给内层按钮写虚拟键时，外层 `folder_tabs` 会合并，按钮会保留在同一个对象中。
+
 省略 `modifiers` 时，下面的循环使用空数组。传入 `modifiers = [{ block = { factor = 2 } } { block = { factor = 3 } }]` 时，两轮生成的虚拟键分别为 `modifier%0` 和 `modifier%1`。
 
 ~~~efdf
-&repeat = {
-    items = ${modifiers = []}
-    template = { modifier%${index} = ${block} }
+&define = {
+    build_modifiers(modifiers = []) = {
+        &repeat = {
+            items = ${modifiers}
+            template = { modifier%${index} = ${block} }
+        }
+    }
 }
+&use = @build_modifiers
 ~~~
 
-## 删除、数组去重、重置和裸条目
+## 删除、保留、数组去重、重置和裸条目
 
 | 写法 | 效果 |
 | --- | --- |
 | `field = &delete` | 将同一完整键的成员标记为删除。后一次赋值可以用新值重建该成员。 |
 | `&delete = [field button%old]` | 在生成和合并完成后，删除当前对象中匹配完整键的成员。 |
+| `&delete_all = [path]` | 在生成和合并完成后，删除当前对象中键名为 `path` 的所有成员。 |
+| `&keep = [folder path%3]` | 在生成和合并完成后，将指定完整键加入当前对象的保留名单。 |
+| `&keep_all = [path]` | 将当前对象中键名为 `path` 的所有成员加入保留名单。 |
 | `&unique = [categories names%0]` | 在输出时按完整键对当前对象中的指定标量数组去重。 |
-| `&replace = true` | 清空当前对象到这一位置为止已积累的成员、删除清单和去重清单。模板展开时，重置作用于该模板自己的对象。 |
+| `&replace = true` | 清空当前对象到这一位置为止已积累的成员以及删除、保留和去重清单。模板展开时，重置作用于该模板自己的对象。 |
 | `unit = &bare` | 输出无赋值的裸条目 `unit`。 |
 | `&bare = { x = 1 }` | 向当前对象输出一个匿名块。 |
 
-指令分隔符可以写成 `=` 或 `:`。`&import`、`&delete` 和 `&unique` 的方括号清单允许用空白或逗号分隔，也可写尾逗号。数组值的元素用空白分隔。
+指令分隔符可以写成 `=` 或 `:`。`&import`、`&delete`、`&delete_all`、`&keep`、`&keep_all` 和 `&unique` 的方括号清单允许用空白或逗号分隔，也可写尾逗号。数组值的元素用空白分隔。
+
+### 按键名删除
+
+`&delete = [path%3]` 精确删除指定完整键。`&delete_all = [path]` 只匹配解析后的键名，会删除当前对象下的 `path`、`path%3` 和 `path%custom` 等成员。清单中只写键名，带虚拟后缀的 `&delete_all = [path%3]` 会报错。匹配范围是当前对象的直接成员，`path_cost` 和子对象中的 `path` 会保留。缺少匹配项时跳过。
+
+~~~efdf
+TECH_ban_tech = {
+    &delete = [folder%old]
+    &delete_all = [path]
+}
+~~~
+
+两条删除指令都可以放进宏，也都作用于底稿和后续展开生成的成员。`&replace = true` 会清空当前对象已收集的删除清单。`delete = [...]` 是普通字段，删除指令要带 `&`。
+
+### 保留对象成员
+
+`&keep` 按完整键匹配，`&keep_all` 按解析后的键名匹配，后者的清单只写键名。两种指令可以各写多次，成员只要匹配任意一份保留名单就会被选中。筛选在模板展开和对象合并后作用于当前对象的直接具名成员，保留原有顺序。选中的子对象仍应用它自己内部的指令。匿名条目照常输出。
+
+~~~efdf
+technology = {
+    folder = { name = infantry }
+    start_year = 1936
+    path%1 = { leads_to_tech = first }
+    path%3 = { leads_to_tech = third }
+    path%custom = { leads_to_tech = custom }
+    research_cost = 1
+    &keep = [folder start_year]
+    &keep_all = [path]
+    &delete = [path%3]
+}
+~~~
+
+输出保留 `folder`、`start_year` 和两条 `path`（`path%1`、`path%custom`）。删除优先，`path%3` 即使满足保留条件也会被移除。对象只给出空保留名单时，如 `&keep = []`，其具名成员全部被筛掉。被筛掉的对象无法用作 `&before` 或 `&after` 的锚点。
 
 ### 数组去重
 
@@ -176,7 +239,7 @@ vanilla = "E:/SteamLibrary/steamapps/common/Hearts of Iron IV"
 fleet_base = "D:/Mods/FleetBase"
 ~~~
 
-路径表的每个键都是唯一别称，值为双引号包裹的绝对目录。`!{别称}` 只在 `&modifier_file` 内展开，可以在同一字符串中写多次。展开值末尾没有 `/`，分隔符在路径字符串里显式写出。编译器按展开后的完整字符串解析路径，未知的别称会报错。
+路径表的每个键都是唯一别称，值为双引号包裹的绝对目录。`&modifier_file` 和 `&get_object` 的 `file` 参数共用 `!{别称}` 展开规则，同一字符串中可以写多个别称。展开值末尾没有 `/`，分隔符在路径字符串里显式写出。编译器按展开后的完整字符串解析路径，未知的别称会报错。
 
 下面的 `position.gui.efdf` 覆盖底稿中 `main_window` 容器下的 `close_button` 按钮坐标。
 
@@ -225,6 +288,24 @@ guiTypes = {
 
 缺少 `&modifier_file` 时，编译器发出警告并忽略定位指令，插件在编辑器中标出同一警告。锚点缺失、已删除、有歧义、指向非对象，或者定位关系形成循环时，编译报错。
 
+### 从其他文件取对象
+
+`&get_object` 写在成员位置。它从指定文件取出完整的 `键 = { ... }`，展开到指令所在的位置。`rename` 可选，指定展开后的完整键。`with` 可选，用现有对象合并规则修改所取对象的内部属性。例如：
+
+~~~efdf
+technologies = {
+    &get_object = {
+        file = "!{upstream}/common/technologies/artillery.txt"
+        path = technologies::antiair6
+        with = { navy_anti_air_attack_factor = 0.05 }
+    }
+}
+~~~
+
+`path` 从目标文件根对象开始，用 `::` 连接完整键。虚拟后缀照常写，例如 `root::item%2`。键名含字面 `::` 时，只给该段加引号，例如 `root::"literal::key"`。可在同一个输出文件中从多个源文件取成员。
+
+PDX 源按独立提升的规则读取，`@变量` 原样保留。EFDF 源直接读取显式声明，所取成员内部的宏引用、参数和指令进入调用文件后才求值。路径只能经过源文件里显式写出的对象层级。调用方负责提供所需的定义或引用。编译器保护读取过的源文件，生成产物时会拒绝覆盖它们。
+
 ## 编译命令
 
 ~~~powershell
@@ -235,4 +316,10 @@ paraweave compile-all fleet.txt.efdf position.gui.efdf --reference fleet.ref.efd
 
 `--reference` 可重复提供多份引用文件，`--paths` 传入一份路径表。未指定 `-o` 时，单文件编译把 PDX 写到标准输出。批量编译需要输出目录，可以用 `--root` 保留相对于指定目录的层级。
 
-JetBrains 插件的 ParaWeave 工具窗口提供 References 和 Paths 配置，并将这些输入用于预览、单文件编译和模组编译。**Preview** 在 IDE 编辑器中打开只读的编译结果，**Preview Lifted Base** 打开只读的底稿提升结果。编译诊断显示在工具窗口。完整工作流见 [JetBrains 插件](../README.md#jetbrains-插件)。
+## JetBrains 插件
+
+ParaWeave 工具窗口中的 **References** 和 **Paths** 用于预览和编译。**Preview** 根据当前编辑快照打开只读的编译结果。带 `&modifier_file` 的文件可用 **Open Base File** 在编辑器中打开底稿，或用 **Preview Lifted Base** 打开只读的底稿提升结果。EFDF 底稿直接预览原文本。
+
+编译预览和底稿提升预览分别保存在 IDE 系统缓存的项目专属目录。成功刷新会覆盖同类预览并更新标签，后缀变化时替换标签。刷新失败时，工具窗口显示可换行的诊断，并保留上次成功的结果。停在预览标签时，预览操作继续使用对应的源文件。正式产物可用 **Compile File** 或 **Compile Mod** 写出。项目树按引擎算出的产物名折叠同目录文件，包含 `&output_name` 改名和 `&loc` 添加语言后缀的产物。
+
+在 `@name(…)` 的实参列表内调用 **Parameter Info**（默认 Windows 键位 `Ctrl+P`），可以查看签名与默认值。参数名补全会显示可用形参。对宏名、命名实参或定义体的参数引用可以使用 **Go to Declaration**，对声明可以使用 **Find Usages**。跨文件解析遵循 `&import` 和工具窗口中启用的 **References**，支持直接读取编辑器中的声明。

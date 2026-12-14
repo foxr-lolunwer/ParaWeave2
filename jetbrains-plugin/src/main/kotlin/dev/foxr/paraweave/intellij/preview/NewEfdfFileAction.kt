@@ -89,7 +89,7 @@ internal fun createEfdfFile(
 private const val EFDF_SUFFIX = ".efdf"
 
 private val suffixPresets = listOf(EFDF_SUFFIX) +
-    (liftableExtensions + listOf("ref", "paths", "mod")).map { "." + it + EFDF_SUFFIX }
+    (liftableExtensions + listOf("yml", "ref", "paths", "mod")).map { "." + it + EFDF_SUFFIX }
 
 internal fun efdfFileName(input: String, suffix: String = EFDF_SUFFIX): String? {
     val base = input.trim()

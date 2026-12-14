@@ -17,10 +17,11 @@ data class Diagnostic @JvmOverloads constructor(
     val severity: DiagnosticSeverity = DiagnosticSeverity.ERROR,
 )
 
-data class EngineResult(
+data class EngineResult @JvmOverloads constructor(
     val text: String?,
     val diagnostics: List<Diagnostic> = emptyList(),
     val modifierInputs: Set<Path> = emptySet(),
+    val outputName: String? = null,
 ) {
     val successful: Boolean get() = text != null
 }
@@ -36,6 +37,7 @@ data class CompileOptions(
 }
 
 data class ModifierInputResult(val path: Path?, val diagnostics: List<Diagnostic> = emptyList())
+data class OutputFileResult(val name: String?, val diagnostics: List<Diagnostic> = emptyList())
 
 data class PathTableResult(val aliases: Map<String, Path>, val diagnostics: List<Diagnostic> = emptyList())
 
@@ -88,6 +90,9 @@ internal enum class ArrayKind { BRACES, BRACKETS }
 
 internal enum class PlacementSide(val directive: String) { BEFORE("&before"), AFTER("&after") }
 
+internal data class FormalParameter(val defaultValue: Expr?)
+internal data class Definition(val parameters: Map<String, FormalParameter>, val body: Expr, val at: Location)
+
 internal sealed interface Expr {
     val at: Location
 
@@ -122,7 +127,7 @@ internal sealed interface Entry {
         override val at: Location get() = value.at
     }
 
-    data class Define(val definitions: Map<String, Expr>, override val at: Location) : Entry
+    data class Define(val definitions: Map<String, Definition>, override val at: Location) : Entry
     data class Use(val value: Expr, override val at: Location) : Entry
     data class Bare(val value: Expr, override val at: Location) : Entry
     data class Repeat(
@@ -134,6 +139,9 @@ internal sealed interface Entry {
 
     data class Replace(override val at: Location) : Entry
     data class Delete(val keys: List<Key>, override val at: Location) : Entry
+    data class DeleteAll(val names: List<Name>, override val at: Location) : Entry
+    data class Keep(val keys: List<Key>, override val at: Location) : Entry
+    data class KeepAll(val names: List<Name>, override val at: Location) : Entry
     data class Unique(val keys: List<Key>, override val at: Location) : Entry
     data class Place(val side: PlacementSide, val anchor: Key, override val at: Location) : Entry {
         fun inactiveWarning(): Diagnostic = at.diagnostic(
@@ -144,6 +152,15 @@ internal sealed interface Entry {
     data class Import(val ids: List<ImportId>, override val at: Location) : Entry
     data class Export(val id: String, override val at: Location) : Entry
     data class ModifierFile(val path: String, override val at: Location) : Entry
+    data class Localization(val code: String, override val at: Location) : Entry
+    data class OutputName(val stem: String, override val at: Location) : Entry
+    data class GetObject(
+        val file: Expr,
+        val path: List<Key>,
+        val rename: Key?,
+        val overlay: Expr.Block?,
+        override val at: Location,
+    ) : Entry
 }
 
 internal data class ImportId(val id: String, val at: Location)

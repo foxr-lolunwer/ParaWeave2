@@ -93,13 +93,21 @@ class EfdfCompletion : CompletionContributor() {
         val reference = parameters.originalFile.name.endsWith(".ref.efdf", true)
         val insideObject = objectDepth(document, start - 1) > 0
         val directives = if (reference) listOf("export", "define")
-            else listOf("modifier_file", "import", "define", "use", "repeat", "delete", "unique", "replace", "bare")
+            else listOf("modifier_file", "import", "define", "use", "repeat", "get_object", "delete", "delete_all", "keep", "keep_all", "unique", "replace", "bare")
         val prefix = document.subSequence(start, offset).toString()
         val matches = result.withPrefixMatcher(prefix)
         for (directive in directives) matches.addElement(LookupElementBuilder.create(directive))
         if (insideObject) {
+            if (reference) {
+                for (directive in listOf("delete_all", "keep", "keep_all", "get_object")) matches.addElement(LookupElementBuilder.create(directive))
+            }
             matches.addElement(LookupElementBuilder.create("before"))
             matches.addElement(LookupElementBuilder.create("after"))
+        } else if (!reference) {
+            matches.addElement(LookupElementBuilder.create("output_name"))
+            if (parameters.originalFile.name.endsWith(".yml.efdf", true)) {
+                matches.addElement(LookupElementBuilder.create("loc"))
+            }
         }
     }
 

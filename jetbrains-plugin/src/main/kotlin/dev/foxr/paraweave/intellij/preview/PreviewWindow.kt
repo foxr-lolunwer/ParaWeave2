@@ -34,6 +34,7 @@ import java.awt.FlowLayout
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Locale
 import kotlin.io.path.name
 import javax.swing.JButton
 import javax.swing.JLabel
@@ -379,9 +380,16 @@ private class CompilationPanel(private val project: Project) : Disposable {
                     val batch = ParaWeaveEngine.compileAll(inputs.map { it.second }, refs, options = table.options)
                     val bases = batch.files.flatMapTo(hashSetOf()) { it.modifierInputs }
                     problems += batch.referenceDiagnostics.map { it.previewMessage() }
-                    for ((input, compiled) in inputs.zip(batch.files)) {
+                    val jobs = inputs.zip(batch.files)
+                    val duplicates = jobs.filter { it.second.successful }
+                        .groupBy { files.outputPath(it.first.first, it.second).toString().lowercase(Locale.ROOT) }
+                        .filterValues { it.size > 1 }
+                    if (duplicates.isNotEmpty()) {
+                        problems += duplicates.keys.map { "Multiple inputs map to the same output path: $it" }
+                    }
+                    for ((input, compiled) in jobs) {
                         problems += compiled.diagnostics.map { it.previewMessage() }
-                        if (compiled.successful) publish(input.first, compiled, bases)
+                        if (compiled.successful && duplicates.isEmpty()) publish(input.first, compiled, bases)
                     }
                     result = JobResult("Compiled ${written.size} / ${inputs.size} files.", problems, written, checked, table)
                     return
@@ -400,7 +408,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
                 if (text != null) {
                     if (mode == Mode.PREVIEW) {
                         indicator.checkCanceled()
-                        preview = previews.write(PreviewKind.COMPILED, compiledOutputName(path.name), text)
+                        preview = previews.write(PreviewKind.COMPILED, requireNotNull(compiled.outputName), text)
                     } else {
                         publish(path, compiled, compiled.modifierInputs)
                     }

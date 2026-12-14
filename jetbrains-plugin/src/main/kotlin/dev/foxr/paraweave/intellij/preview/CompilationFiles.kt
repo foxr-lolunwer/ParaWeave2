@@ -6,6 +6,7 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.StoragePathMacros
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SimpleModificationTracker
 import com.intellij.util.messages.Topic
 import dev.foxr.paraweave.intellij.Hoi4Objects
 import dev.foxr.paraweave2.CompileOptions
@@ -26,6 +27,7 @@ class ReferenceSetting(var path: String = "", var enabled: Boolean = true)
 @Service(Service.Level.PROJECT)
 @State(name = "ParaWeaveReferenceFiles", storages = [Storage(StoragePathMacros.WORKSPACE_FILE)])
 class ReferenceSettings(private val project: Project) : PersistentStateComponent<ReferenceSettings.StateData> {
+    internal val modifications = SimpleModificationTracker()
     class StateData {
         var references: MutableList<ReferenceSetting> = mutableListOf()
         var pathTable: String = ""
@@ -36,6 +38,7 @@ class ReferenceSettings(private val project: Project) : PersistentStateComponent
     override fun getState() = data
     override fun loadState(state: StateData) {
         data = state
+        modifications.incModificationCount()
     }
 
     fun snapshot() = data.references.map { ReferenceSetting(it.path, it.enabled) }
@@ -80,7 +83,10 @@ class ReferenceSettings(private val project: Project) : PersistentStateComponent
     private fun storedPath(root: Path, path: Path): String =
         if (path.startsWith(root)) root.relativize(path).toString() else path.toString()
 
-    private fun notifyChange() = project.messageBus.syncPublisher(CompilationInputsListener.TOPIC).inputsChanged()
+    private fun notifyChange() {
+        modifications.incModificationCount()
+        project.messageBus.syncPublisher(CompilationInputsListener.TOPIC).inputsChanged()
+    }
 }
 
 internal fun interface CompilationInputsListener {
@@ -112,8 +118,6 @@ internal fun isReferenceOrConfigurationName(name: String): Boolean =
     isReferenceFileName(name) || ParaWeaveEngine.isConfigurationFile(name)
 
 internal fun isReferenceFileName(name: String): Boolean = name.endsWith(".ref.efdf", true)
-
-internal fun compiledOutputName(inputName: String): String = inputName.dropLast(EFDF_SUFFIX.length)
 
 internal class CompilationFiles(private val root: Path, private val unsaved: Map<Path, String>) {
     val options = CompileOptions(virtualObjectKeys = { Hoi4Objects.keys(it.name) }, readFile = ::readText)
@@ -171,11 +175,11 @@ internal class CompilationFiles(private val root: Path, private val unsaved: Map
         paths.filter { !isPreviewPath(it) && Files.isRegularFile(it) && canCompilePath(it.name) }.sorted().toList()
     }
 
-    fun outputPath(input: Path): Path = input.resolveSibling(compiledOutputName(input.name))
+    fun outputPath(input: Path, result: EngineResult): Path = input.resolveSibling(requireNotNull(result.outputName))
 
     fun publish(input: Path, result: EngineResult, modifierInputs: Set<Path>): Path {
-        val path = outputPath(input)
-        if (path in modifierInputs) throw IOException("Output would overwrite a modifier input: $path")
+        val path = outputPath(input, result)
+        if (path in modifierInputs) throw IOException("Output would overwrite a source input: $path")
         if (path in unsaved) throw IOException("Output has unsaved changes: $path")
         replaceOutput(path, requireNotNull(result.text))
         return path
