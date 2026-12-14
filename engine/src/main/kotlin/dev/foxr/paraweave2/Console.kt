@@ -65,7 +65,8 @@ private object Console {
             System.out.write(text.toByteArray(Charsets.UTF_8))
             System.out.flush()
         } else {
-            require(options.output.toAbsolutePath().normalize() !in result.modifierInputs) {
+            val protected = protectedInputs(options) + result.modifierInputs
+            require(options.output.toAbsolutePath().normalize() !in protected) {
                 "The output would overwrite a source input: " + options.output
             }
             publish(options.output, text)
@@ -76,7 +77,10 @@ private object Console {
     private fun compileAll(options: Options, compilation: CompileOptions): Int {
         require(options.inputs.isNotEmpty()) { "Provide at least one EFDF input file" }
         val output = requireNotNull(options.output) { "Provide an output directory with '--output'" }
-        val inputs = options.inputs.filterNot { ParaWeaveEngine.isConfigurationFile(it.fileName.toString()) }
+        val inputs = options.inputs.filterNot {
+            val name = it.fileName.toString()
+            ParaWeaveEngine.isConfigurationFile(name) || name.endsWith(".ref.efdf", true)
+        }
         val root = options.root?.toAbsolutePath()?.normalize()
         val relatives = inputs.map { path ->
             val name = path.fileName.toString()
@@ -96,7 +100,8 @@ private object Console {
         var failed = false
         for ((index, path) in inputs.withIndex()) {
             try {
-                readable += read(path) to relatives[index]
+                val source = read(path)
+                if (!ParaWeaveEngine.isReference(source)) readable += source to relatives[index]
             } catch (error: IOException) {
                 failed = true
                 System.err.println(path.toString() + ": " + error.message)
@@ -118,7 +123,7 @@ private object Console {
         require(outputPaths.distinct().size == outputPaths.size) {
             "Multiple inputs map to the same output path. Use distinct output names or '--root' to preserve source subdirectories."
         }
-        val modifierInputs = result.files.flatMapTo(hashSetOf()) { it.modifierInputs }
+        val protected = result.files.flatMapTo(protectedInputs(options)) { it.modifierInputs }
         for ((index, file) in result.files.withIndex()) {
             file.diagnostics.forEach(::printDiagnostic)
             val text = file.text
@@ -126,7 +131,7 @@ private object Console {
                 failed = true
             } else {
                 val destination = requireNotNull(destinations[index])
-                if (destination.toAbsolutePath().normalize() in modifierInputs) {
+                if (destination.toAbsolutePath().normalize() in protected) {
                     failed = true
                     System.err.println("The output would overwrite a source input: $destination")
                     continue
@@ -141,6 +146,11 @@ private object Console {
         }
         return if (failed) 1 else 0
     }
+
+    private fun protectedInputs(options: Options): MutableSet<Path> =
+        (options.inputs + options.references + listOfNotNull(options.paths)).mapTo(hashSetOf()) {
+            it.toAbsolutePath().normalize()
+        }
 
     private fun read(path: Path) = SourceFile(path.toString(), Files.readString(path, Charsets.UTF_8))
 

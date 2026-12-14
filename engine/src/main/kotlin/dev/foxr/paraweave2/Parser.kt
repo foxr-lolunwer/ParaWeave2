@@ -504,6 +504,8 @@ private class Lexer(
             when (char) {
                 '{' -> return Token(Kind.OPEN, start, index)
                 '}' -> return Token(Kind.CLOSE, start, index)
+                '[' -> return Token(Kind.LIST, start, index)
+                ']' -> return Token(Kind.END_LIST, start, index)
                 '=', '>', '<', '!' -> {
                     if (char != '=' && peek() == '=') index++
                     if (char == '!' && index == start + 1) fail(start, "Expected '!='")
@@ -513,8 +515,6 @@ private class Lexer(
             if (!native) {
                 if (literalOnly && char in "@&$") fail(start, "Collection defaults can contain only literal values")
                 when (char) {
-                    '[' -> return Token(Kind.LIST, start, index)
-                    ']' -> return Token(Kind.END_LIST, start, index)
                     '(' -> return Token(Kind.PAREN, start, index)
                     ')' -> return Token(Kind.END_PAREN, start, index)
                     '@' -> return Token(Kind.AT, start, index)
@@ -548,9 +548,9 @@ private class Lexer(
 
     private fun wordContinues(): Boolean {
         val char = text[index]
-        if (char.isWhitespace() || char in "{}=<>!#\"") return false
+        if (char.isWhitespace() || char in "{}[]=<>!#\"") return false
         if (native) return true
-        if (char in "'@&\$%[],()") return false
+        if (char in "'@&\$%,()") return false
         return when (char) {
             ':' -> index + 1 < text.length && text[index + 1].let { !it.isWhitespace() && it !in ":{}=<>!#\"'@&\$[],()" }
             '+' -> index + 1 == text.length || text[index + 1] != '='

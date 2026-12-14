@@ -70,6 +70,30 @@ import javax.swing.JTextArea
 import javax.swing.ScrollPaneConstants
 
 class PlatformIntegrationTest : BasePlatformTestCase() {
+    fun testCompilationCannotPublishOverSourceOrConfiguredInputs() {
+        val root = Files.createTempDirectory("paraweave-protected-inputs-")
+        try {
+            val compiler = CompilationFiles(root, emptyMap())
+            val data = root.resolve("source.txt.efdf")
+            val otherSource = Files.writeString(root.resolve("other.efdf"), "source = yes")
+            val table = Files.writeString(root.resolve("game.paths.efdf"), "")
+            val generated = dev.foxr.paraweave2.EngineResult("output = yes", outputName = "other.efdf")
+            assertThrows(IOException::class.java) { compiler.publish(data, generated, emptySet()) }
+            assertThrows(IOException::class.java) {
+                compiler.publish(data, generated.copy(outputName = table.fileName.toString()), setOf(table))
+            }
+            assertThrows(IOException::class.java) {
+                compiler.publish(data, generated.copy(outputName = data.fileName.toString()), emptySet())
+            }
+            assertEquals("source = yes", Files.readString(otherSource))
+            assertEquals("", Files.readString(table))
+            val output = compiler.publish(data, generated.copy(outputName = "source.txt"), emptySet())
+            assertEquals("output = yes", Files.readString(output))
+        } finally {
+            FileUtil.delete(root.toFile())
+        }
+    }
+
     fun testSignedMacrosResolveAndFindUsagesAcrossEnabledReferences() {
         val directory = Files.createTempDirectory("paraweave-signed-references-")
         val settings = project.service<ReferenceSettings>()
@@ -755,6 +779,15 @@ class PlatformIntegrationTest : BasePlatformTestCase() {
             assertEquals("plain", plainOutput.virtualFile?.name)
             assertEquals("renamed_l_simp_chinese.yml", result.getValue("locale.yml.efdf").children.filterIsInstance<PsiFileNode>().single().virtualFile?.name)
             assertEquals("renamed.gui", result.getValue("old.name.gui.efdf").children.filterIsInstance<PsiFileNode>().single().virtualFile?.name)
+
+            val renameSource = requireNotNull(result.getValue("old.name.gui.efdf").virtualFile)
+            val document = requireNotNull(FileDocumentManager.getInstance().getDocument(renameSource))
+            provider.modify(parent, nodes, settings)
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.setText("&output_name = \"unbuilt\"")
+            }
+            val afterEdit = provider.modify(parent, nodes, settings).filterIsInstance<PsiFileNode>()
+            assertTrue(afterEdit.any { it.virtualFile?.name == "renamed.gui" })
 
             val nestingDisabled = object : ProjectViewSettings {
                 override fun isUseFileNestingRules() = false

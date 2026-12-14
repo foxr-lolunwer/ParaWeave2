@@ -8,6 +8,7 @@ import com.intellij.ide.projectView.impl.nodes.PsiFileNode
 import com.intellij.ide.util.treeView.AbstractTreeNode
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import dev.foxr.paraweave.intellij.preview.canCompilePath
@@ -53,11 +54,26 @@ class EfdfNestingProvider : TreeStructureProvider, DumbAware {
     }
 
     private fun outputName(file: VirtualFile): String? = try {
-        val text = FileDocumentManager.getInstance().getCachedDocument(file)?.immutableCharSequence?.toString()
-            ?: VfsUtilCore.loadText(file)
-        ParaWeaveEngine.readOutputFile(SourceFile(file.path, text)).name
+        val document = FileDocumentManager.getInstance().getCachedDocument(file)
+        val stamp = document?.modificationStamp ?: file.modificationStamp
+        val fromEditor = document != null
+        val cached = file.getUserData(outputNames)
+        if (cached != null && cached.stamp == stamp && cached.fromEditor == fromEditor && cached.fileName == file.name) {
+            cached.output
+        } else {
+            val text = document?.immutableCharSequence?.toString() ?: VfsUtilCore.loadText(file)
+            val output = ParaWeaveEngine.readOutputFile(SourceFile(file.path, text)).name
+            file.putUserData(outputNames, CachedOutput(file.name, stamp, fromEditor, output))
+            output
+        }
     } catch (_: IOException) {
         null
+    }
+
+    private data class CachedOutput(val fileName: String, val stamp: Long, val fromEditor: Boolean, val output: String?)
+
+    private companion object {
+        val outputNames = Key.create<CachedOutput>("paraweave.output.name")
     }
 }
 

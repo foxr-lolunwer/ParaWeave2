@@ -119,6 +119,11 @@ internal fun isReferenceOrConfigurationName(name: String): Boolean =
 
 internal fun isReferenceFileName(name: String): Boolean = name.endsWith(".ref.efdf", true)
 
+internal fun configuredInputPaths(root: Path, references: List<ReferenceSetting>, pathTable: String): Set<Path> =
+    (references.map { it.path } + pathTable).filter { it.isNotBlank() }.mapNotNullTo(hashSetOf()) {
+        runCatching { root.resolve(it).normalize() }.getOrNull()
+    }
+
 internal class CompilationFiles(private val root: Path, private val unsaved: Map<Path, String>) {
     val options = CompileOptions(virtualObjectKeys = { Hoi4Objects.keys(it.name) }, readFile = ::readText)
 
@@ -177,9 +182,11 @@ internal class CompilationFiles(private val root: Path, private val unsaved: Map
 
     fun outputPath(input: Path, result: EngineResult): Path = input.resolveSibling(requireNotNull(result.outputName))
 
-    fun publish(input: Path, result: EngineResult, modifierInputs: Set<Path>): Path {
+    fun publish(input: Path, result: EngineResult, protectedInputs: Set<Path>): Path {
         val path = outputPath(input, result)
-        if (path in modifierInputs) throw IOException("Output would overwrite a source input: $path")
+        if (path == input || path in protectedInputs || path.name.endsWith(EFDF_SUFFIX, true) && Files.exists(path)) {
+            throw IOException("Output would overwrite a source input: $path")
+        }
         if (path in unsaved) throw IOException("Output has unsaved changes: $path")
         replaceOutput(path, requireNotNull(result.text))
         return path

@@ -46,11 +46,10 @@ private fun renderLocalization(block: PdxValue.Block, language: String, at: Loca
     append('\uFEFF').append("l_").append(language).append(":\n")
     for (entry in block.entries) {
         if (entry !is PdxEntry.Field) at.fail("HOI4 localization requires named, top-level entries")
-        if (block.omits(entry.key) || entry.value == null) continue
+        val value = block.outputValue(entry) ?: continue
         val key = entry.key.name
         if (!localizationKey.matches(key)) at.fail("Invalid HOI4 localization key '$key'")
         if (!keys.add(key)) at.fail("Duplicate HOI4 localization key '$key' after removing virtual suffixes")
-        val value = entry.value
         if (entry.operator != "=" || value !is PdxValue.Atom || !value.quoted) {
             at.fail("HOI4 localization entry '$key' requires a double-quoted string")
         }

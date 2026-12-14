@@ -39,6 +39,7 @@ import kotlin.io.path.name
 import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JPanel
+import javax.swing.Timer
 
 class PreviewWindow : ToolWindowFactory {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
@@ -69,6 +70,15 @@ private class CompilationPanel(private val project: Project) : Disposable {
     private var busy = false
     private var disposed = false
     private var referenceRevision = 0
+    private var configuredInputsChanged = false
+    private var watchedInputs = root()?.let { configuredInputPaths(it, settings.snapshot(), settings.pathTable) }.orEmpty()
+    private val editorUpdate = Timer(180) {
+        if (configuredInputsChanged) {
+            configuredInputsChanged = false
+            refreshReferences()
+        }
+        updateCompileButtons()
+    }.apply { isRepeats = false }
 
     val preview = JPanel(BorderLayout()).apply {
         add(JPanel(java.awt.GridLayout(0, 1)).apply {
@@ -128,7 +138,10 @@ private class CompilationPanel(private val project: Project) : Disposable {
             settings.pathTable = ""
         }
         val connection = project.messageBus.connect(this)
-        connection.subscribe(CompilationInputsListener.TOPIC, CompilationInputsListener { refreshReferences() })
+        connection.subscribe(CompilationInputsListener.TOPIC, CompilationInputsListener {
+            watchedInputs = root()?.let { configuredInputPaths(it, settings.snapshot(), settings.pathTable) }.orEmpty()
+            refreshReferences()
+        })
         connection.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun selectionChanged(event: com.intellij.openapi.fileEditor.FileEditorManagerEvent) {
                 updateCompileButtons()
@@ -136,18 +149,19 @@ private class CompilationPanel(private val project: Project) : Disposable {
         })
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
-                if (ApplicationManager.getApplication().isDispatchThread &&
-                    FileDocumentManager.getInstance().getFile(event.document) == selected()
-                ) updateCompileButtons()
+                if (!ApplicationManager.getApplication().isDispatchThread) return
+                val changed = FileDocumentManager.getInstance().getFile(event.document) ?: return
+                val configured = localPath(changed)?.let { it in watchedInputs } == true
+                if (configured || changed == selected()) {
+                    configuredInputsChanged = configuredInputsChanged || configured
+                    editorUpdate.restart()
+                }
             }
         }, this)
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
             override fun after(events: List<VFileEvent>) {
                 val projectRoot = root() ?: return
-                val configured = settings.snapshot().map { it.path } + settings.pathTable
-                val paths = configured.filter { it.isNotBlank() }.mapNotNull { setting ->
-                    runCatching { projectRoot.resolve(setting).normalize() }.getOrNull()
-                }
+                val paths = configuredInputPaths(projectRoot, settings.snapshot(), settings.pathTable)
                 if (paths.isEmpty() || events.none { event ->
                         val changed = runCatching { Path.of(event.path).toAbsolutePath().normalize() }.getOrNull()
                         changed != null && paths.any { it.startsWith(changed) }
@@ -165,6 +179,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
 
     override fun dispose() {
         disposed = true
+        editorUpdate.stop()
     }
 
     private fun selectPathTable() {
@@ -340,6 +355,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
         val files = CompilationFiles(root, unsaved())
         val entries = settings.snapshot()
         val pathTable = settings.pathTable
+        val configuredInputs = configuredInputPaths(root, entries, pathTable)
         val revision = ++referenceRevision
         output.showResult("")
         busy = true
@@ -378,7 +394,8 @@ private class CompilationPanel(private val project: Project) : Disposable {
                         }
                     }
                     val batch = ParaWeaveEngine.compileAll(inputs.map { it.second }, refs, options = table.options)
-                    val bases = batch.files.flatMapTo(hashSetOf()) { it.modifierInputs }
+                    val protected = batch.files.flatMapTo(configuredInputs.toMutableSet()) { it.modifierInputs }
+                    inputs.mapTo(protected) { it.first }
                     problems += batch.referenceDiagnostics.map { it.previewMessage() }
                     val jobs = inputs.zip(batch.files)
                     val duplicates = jobs.filter { it.second.successful }
@@ -389,7 +406,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
                     }
                     for ((input, compiled) in jobs) {
                         problems += compiled.diagnostics.map { it.previewMessage() }
-                        if (compiled.successful && duplicates.isEmpty()) publish(input.first, compiled, bases)
+                        if (compiled.successful && duplicates.isEmpty()) publish(input.first, compiled, protected)
                     }
                     result = JobResult("Compiled ${written.size} / ${inputs.size} files.", problems, written, checked, table)
                     return
@@ -410,7 +427,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
                         indicator.checkCanceled()
                         preview = previews.write(PreviewKind.COMPILED, requireNotNull(compiled.outputName), text)
                     } else {
-                        publish(path, compiled, compiled.modifierInputs)
+                        publish(path, compiled, configuredInputs + compiled.modifierInputs)
                     }
                 }
                 val heading = if (mode == Mode.PREVIEW) previewStatus(preview, path)

@@ -90,6 +90,7 @@ internal class Lifter(private val forceVirtualKeys: Set<String>, virtualObjectKe
 
     private fun liftValue(value: Expr): PdxValue = when (value) {
         is Expr.Atom -> value.name.literal().let { PdxValue.Atom(it.text, it.quoted) }
+        is Expr.Array -> PdxValue.Array(value.kind, value.items.map(::liftValue))
         is Expr.Block -> if (isNativeArray(value)) {
             PdxValue.Array(ArrayKind.BRACES, value.entries.map { liftValue((it as Entry.Item).value) })
         } else {
@@ -105,6 +106,19 @@ internal class Lifter(private val forceVirtualKeys: Set<String>, virtualObjectKe
 }
 
 internal fun render(block: PdxValue.Block, efdf: Boolean): String = PdxWriter(efdf).render(block)
+
+internal fun PdxValue.Block.outputValue(field: PdxEntry.Field): PdxValue? {
+    if (omits(field.key)) return null
+    val value = field.value ?: return null
+    val at = finalUniques[field.key] ?: return value
+    val array = value as? PdxValue.Array ?: at.fail("The '&unique' target '${field.key}' must be an array")
+    val seen = HashSet<PdxValue.Atom>()
+    val items = array.items.filter {
+        val item = it as? PdxValue.Atom ?: at.fail("The '&unique' target '${field.key}' must contain only scalar elements")
+        seen.add(item)
+    }
+    return array.copy(items = items)
+}
 
 private class PdxWriter(private val efdf: Boolean) {
     private val output = StringBuilder()
@@ -127,12 +141,7 @@ private class PdxWriter(private val efdf: Boolean) {
     private fun entries(record: PdxValue.Block, level: Int) {
         for (entry in record.entries) {
             val value = when (entry) {
-                is PdxEntry.Field -> {
-                    if (record.omits(entry.key)) continue
-                    val current = entry.value ?: continue
-                    val uniqueAt = record.finalUniques[entry.key]
-                    if (uniqueAt == null) current else unique(current, entry.key, uniqueAt)
-                }
+                is PdxEntry.Field -> record.outputValue(entry) ?: continue
                 is PdxEntry.Item -> entry.value
             }
             indent(level)
@@ -155,16 +164,6 @@ private class PdxWriter(private val efdf: Boolean) {
             value(value, level)
             output.append('\n')
         }
-    }
-
-    private fun unique(value: PdxValue, key: KeyId, at: Location): PdxValue.Array {
-        val array = value as? PdxValue.Array ?: at.fail("The '&unique' target '$key' must be an array")
-        val seen = HashSet<PdxValue.Atom>()
-        val items = array.items.filter {
-            val item = it as? PdxValue.Atom ?: at.fail("The '&unique' target '$key' must contain only scalar elements")
-            seen.add(item)
-        }
-        return array.copy(items = items)
     }
 
     private fun value(value: PdxValue, level: Int) {

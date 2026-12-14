@@ -52,14 +52,15 @@ internal class Scope(val parent: Scope?, val definitions: Map<String, Definition
 }
 
 internal fun definitions(block: Expr.Block): Map<String, Definition> {
-    val result = linkedMapOf<String, Definition>()
+    var result: MutableMap<String, Definition>? = null
     for (entry in block.entries) {
         if (entry !is Entry.Define) continue
+        val local = result ?: linkedMapOf<String, Definition>().also { result = it }
         for ((name, value) in entry.definitions) {
-            if (result.put(name, value) != null) value.at.fail("Duplicate definition '$name' in the same scope")
+            if (local.put(name, value) != null) value.at.fail("Duplicate definition '$name' in the same scope")
         }
     }
-    return result
+    return result.orEmpty()
 }
 
 private data class Context(
@@ -88,7 +89,8 @@ internal class Evaluator(
     }
 
     private fun apply(block: Expr.Block, context: Context, record: Record) {
-        val ctx = context.copy(scope = Scope(context.scope, definitions(block)))
+        val local = definitions(block)
+        val ctx = if (local.isEmpty()) context else context.copy(scope = Scope(context.scope, local))
         for (entry in block.entries) {
             visit(entry.at)
             when (entry) {
@@ -372,10 +374,11 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     val finalDeletes = base?.finalDeletes.orEmpty().toMutableSet()
     val finalDeleteNames = base?.finalDeleteNames.orEmpty().toMutableSet()
     private var keepSelection = base?.finalKeep?.let(::MutableKeepSelection)
-    private val ambiguousKeys = base?.ambiguousKeys.orEmpty()
+    private var ambiguousKeys = base?.ambiguousKeys.orEmpty()
     private val finalUniques = base?.finalUniques.orEmpty().toMutableMap()
     private var placement = base?.placement
     private var originalKeys = base?.originalKeys.orEmpty()
+    private var appendedItems: MutableMap<KeyId, MutableList<PdxValue>>? = null
 
     init {
         entries.forEachIndexed { index, entry ->
@@ -416,6 +419,11 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     }
 
     fun write(field: PdxEntry.Field) {
+        appendedItems?.remove(field.key)
+        store(field)
+    }
+
+    private fun store(field: PdxEntry.Field) {
         val index = positions.putIfAbsent(field.key, entries.size)
         if (index == null) entries += field else entries[index] = field
     }
@@ -436,7 +444,10 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
             else -> at.fail("'+=' requires an array on the left")
         }
         val pending = if (deferAppends && current == null) at else current?.appendAt
-        write(PdxEntry.Field(key, quoted, "=", new.copy(items = previous + new.items), pending))
+        val buffers = appendedItems ?: hashMapOf<KeyId, MutableList<PdxValue>>().also { appendedItems = it }
+        val items = buffers.getOrPut(key) { previous.toMutableList() }
+        items.addAll(new.items)
+        store(PdxEntry.Field(key, quoted, "=", new.copy(items = items), pending))
     }
 
     fun applyResolved(record: PdxValue.Block, at: Location) {
@@ -482,11 +493,23 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
         finalDeleteNames.clear()
         keepSelection = null
         finalUniques.clear()
+        appendedItems = null
+        ambiguousKeys = emptySet()
         originalKeys = emptyMap()
     }
 
+    private fun snapshotEntries(): List<PdxEntry> {
+        val buffers = appendedItems ?: return entries.toList()
+        return entries.map { entry ->
+            if (entry !is PdxEntry.Field || entry.key !in buffers) entry else {
+                val array = entry.value as PdxValue.Array
+                entry.copy(value = array.copy(items = array.items.toList()))
+            }
+        }
+    }
+
     fun finish() = PdxValue.Block(
-        entries.toList(), finalDeletes.toSet(), ambiguousKeys, finalUniques = finalUniques.toMap(), placement = placement,
+        snapshotEntries(), finalDeletes.toSet(), ambiguousKeys, finalUniques = finalUniques.toMap(), placement = placement,
         originalKeys = originalKeys, finalDeleteNames = finalDeleteNames.toSet(),
         finalKeep = keepSelection?.let { KeepSelection(it.keys.toSet(), it.names.toSet()) },
     )

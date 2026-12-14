@@ -47,7 +47,7 @@ private fun orderSiblings(block: PdxValue.Block, baseFields: Map<KeyId, PdxEntry
     val before = hashMapOf<KeyId, MutableList<PdxEntry.Field>>()
     val after = hashMapOf<KeyId, MutableList<PdxEntry.Field>>()
     for ((key, position) in placed) {
-        val anchor = position.anchor
+        val anchor = block.originalKeys[position.anchor] ?: position.anchor
         if (key in baseFields) position.at.fail("Only new objects can use '${position.side.directive}': '$key' already exists")
         if (anchor in block.ambiguousKeys) position.at.fail("Ambiguous insertion anchor '$anchor'; use a disambiguated key from lift")
         val target = fields[anchor] ?: position.at.fail("Insertion anchor '$anchor' is missing or deleted, or excluded by a keep directive")

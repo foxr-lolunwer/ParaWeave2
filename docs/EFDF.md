@@ -61,6 +61,8 @@ fleet = {
 
 两种数组都可包含对象、其他数组和表达式。引号内支持 `\\`、`\"`、`\'`、`\/`、`\n`、`\r`、`\t`、`\b`、`\f` 和四位十六进制的 `\uXXXX`。普通字符串中的 `${名称}` 和 `!{别称}` 是字面文本。格式字符串和底稿路径的展开规则见下文。
 
+提升原版 PDX 时，`[]` 数组直接提升为 EFDF 的 `[]`，包括空数组和嵌套数组。原版文件直接作为覆盖底稿时，也按方括号数组处理。
+
 ## 赋值、追加和虚拟键
 
 ### 重复键判定
@@ -308,6 +310,10 @@ PDX 源按独立提升的规则读取，`@变量` 原样保留。EFDF 源直接�
 
 ## 编译命令
 
+编译先解析当前文件并检查 `&import`，再读取和构建底稿。对象中的字段写入、`+=`、`&use`、`&repeat`、`&get_object` 和 `&replace` 按出现顺序处理。编译器在进入对象时就注册同作用域的全部 `&define`。
+
+每一层覆盖完成合并后，在保留和删除规则筛出的可见对象中计算 `&before` 和 `&after` 的位置。最终输出时应用成员筛选，再对可见的 `&unique` 目标去重或报告类型错误。只有编译成功、输出路径通过检查的结果才会写入文件。
+
 ~~~powershell
 paraweave compile fleet.txt.efdf --reference fleet.ref.efdf -o fleet.txt
 paraweave compile position.gui.efdf --paths local.paths.efdf --virtual-key containerWindowType --virtual-key buttonType -o position.gui
@@ -315,6 +321,8 @@ paraweave compile-all fleet.txt.efdf position.gui.efdf --reference fleet.ref.efd
 ~~~
 
 `--reference` 可重复提供多份引用文件，`--paths` 传入一份路径表。未指定 `-o` 时，单文件编译把 PDX 写到标准输出。批量编译需要输出目录，可以用 `--root` 保留相对于指定目录的层级。
+
+批量编译只为数据文件生成产物。各命令会保护本次输入文件和实际读取的底稿，防止输出覆盖它们。
 
 ## JetBrains 插件
 

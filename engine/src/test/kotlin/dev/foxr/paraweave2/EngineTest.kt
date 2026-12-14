@@ -41,6 +41,37 @@ class EngineTest {
     }
 
     @Test
+    fun checksImportsBeforeLoadingModifierAndSharesNativeLiftAcrossBothConsumers() {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val lifts = java.util.concurrent.atomic.AtomicInteger()
+        val options = CompileOptions(
+            readFile = {
+                reads.incrementAndGet()
+                "item = { name = sample tags = [a] }"
+            },
+            virtualObjectKeys = {
+                lifts.incrementAndGet()
+                setOf("item")
+            },
+        )
+        val invalid = ParaWeaveEngine.compile(
+            source("""&modifier_file = "base.txt" &import = ["missing"]"""),
+            options = options,
+        )
+        assertEquals("Reference 'missing' was not provided", invalid.diagnostics.single().message)
+        assertEquals(0, reads.get())
+
+        val batch = ParaWeaveEngine.compileAll(listOf(
+            source("""&modifier_file = "base.txt" item%sample = { tags += [b] }""", "overlay.txt.efdf"),
+            source("""&get_object = { file = "base.txt" path = item%sample }""", "extracted.txt.efdf"),
+        ), parallelism = 2, options = options)
+        assertTrue("tags = [a b]" in text(batch.files[0]))
+        assertTrue("tags = [a]" in text(batch.files[1]))
+        assertEquals(1, reads.get())
+        assertEquals(1, lifts.get())
+    }
+
+    @Test
     fun modifierFileCompilesEfdfDirectlyAndAcceptsAnInMemoryBaseInTheBatch() {
         val root = Path.of("test-modifier").toAbsolutePath()
         val base = SourceFile(root.resolve("base.txt.efdf").toString(), """
@@ -160,6 +191,20 @@ class EngineTest {
         assertTrue("date > 1940.1.1" in compiled)
         assertTrue("constant = constant:ship.speed" in compiled)
         assertEquals(lifted, text(ParaWeaveEngine.lift(source(compiled))))
+    }
+
+    @Test
+    fun liftingPreservesNativeBracketArraysAndTheirElementKinds() {
+        val original = source("""
+            names = ["HMS One" "HMS Two"]
+            brackets = [1 [2 3] { 4 5 }]
+            empty = []
+        """, "names.txt")
+        val lifted = text(ParaWeaveEngine.lift(original))
+        assertTrue("names = [" in lifted)
+        assertTrue("empty = []" in lifted)
+        val compiled = text(ParaWeaveEngine.compile(source(lifted)))
+        assertEquals(original.text.trim() + "\n", compiled)
     }
 
     @Test
@@ -290,6 +335,25 @@ class EngineTest {
             options = options,
         ))
         assertEquals("a = {\n    name = o\n    x = 100\n}\na = {\n    name = o\n    x = 200\n}\n", explicit)
+    }
+
+    @Test
+    fun replaceClearsInheritedAmbiguityAndPlacementRecognizesAutomaticAliases() {
+        val options = CompileOptions(
+            readFile = { """item = { name = repeated } item = { name = repeated } anchor = { name = base }""" },
+            virtualObjectKeys = { setOf("anchor") },
+        )
+        val replacement = text(ParaWeaveEngine.compile(
+            source("""&modifier_file = "base.txt" &replace = true item%repeated = { name = new }"""),
+            options = options,
+        ))
+        assertEquals("item = {\n    name = new\n}\n", replacement)
+
+        val inserted = text(ParaWeaveEngine.compile(
+            source("""&modifier_file = "base.txt" inserted = { &before = anchor name = new }"""),
+            options = options,
+        ))
+        assertTrue(inserted.indexOf("inserted =") in 0 until inserted.indexOf("anchor ="))
     }
 
     @Test
@@ -943,6 +1007,15 @@ class EngineTest {
         }
         assertFalse(ParaWeaveEngine.compile(source("&loc = \"english\"", "demo.txt.efdf")).successful)
         assertFalse(ParaWeaveEngine.lift(source("l_english:\n k: \"x\"", "demo.yml")).successful)
+    }
+
+    @Test
+    fun localizationValidatesFinalUniqueTargetsAfterFiltering() {
+        val body = """&loc = "english" title = "Sample" &unique = [title]"""
+        val invalid = ParaWeaveEngine.compile(source(body, "sample.yml.efdf"))
+        assertEquals("The '&unique' target 'title' must be an array", invalid.diagnostics.single().message)
+        val removed = ParaWeaveEngine.compile(source("$body &delete = [title]", "sample.yml.efdf"))
+        assertEquals("\uFEFFl_english:\n", text(removed))
     }
 
     @Test
