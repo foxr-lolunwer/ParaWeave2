@@ -25,8 +25,7 @@ import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.content.ContentFactory
 import dev.foxr.paraweave.intellij.EfdfBundle
-import dev.foxr.paraweave.project.EditorLexer
-import dev.foxr.paraweave.project.LexKind
+import dev.foxr.paraweave.project.readEditorFileHeader
 import dev.foxr.paraweave2.ParaWeaveEngine
 import dev.foxr.paraweave2.SourceFile
 import java.awt.BorderLayout
@@ -203,7 +202,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
     private fun refreshReferences() {
         val root = root() ?: return
         val revision = ++referenceRevision
-        val files = CompilationFiles(root, unsaved())
+        val files = CompilationFiles(root, unsavedCompilationFiles())
         val entries = settings.snapshot()
         val table = settings.pathTable
         val app = ApplicationManager.getApplication()
@@ -245,8 +244,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
 
     private fun hasModifierDirective(file: VirtualFile): Boolean {
         val text = FileDocumentManager.getInstance().getCachedDocument(file)?.immutableCharSequence ?: return false
-        if ("&modifier_file" !in text) return false
-        return EditorLexer.tokens(text).any { it.kind == LexKind.DIRECTIVE && it.text == "&modifier_file" }
+        return readEditorFileHeader(text).hasModifier
     }
 
     private fun root(): Path? = projectRoot(project)
@@ -258,13 +256,6 @@ private class CompilationPanel(private val project: Project) : Disposable {
         val path = localPath(file) ?: return null
         val source = if (isPreviewPath(path)) previews.sourceFor(file) else file
         return source?.takeIf { canCompilePath(it.name) }
-    }
-
-    private fun unsaved(): Map<Path, String> {
-        val manager = FileDocumentManager.getInstance()
-        return manager.unsavedDocuments.mapNotNull { document ->
-            manager.getFile(document)?.let(::localPath)?.let { it to document.immutableCharSequence.toString() }
-        }.toMap()
     }
 
     private enum class Mode { PREVIEW, FILE, MOD }
@@ -283,7 +274,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
         val root = root() ?: return
         val source = selected() ?: return
         val path = localPath(source) ?: return
-        val files = CompilationFiles(root, unsaved())
+        val files = CompilationFiles(root, unsavedCompilationFiles())
         val pathTable = settings.pathTable
         output.showResult("")
         busy = true
@@ -308,7 +299,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
                     problems = lifted.diagnostics.map { it.previewMessage() }
                     val text = lifted.text
                     if (text != null) {
-                        val name = if (base.name.endsWith(".efdf", true)) base.name else "${base.name}.efdf"
+                        val name = lifted.outputName ?: if (base.name.endsWith(".efdf", true)) base.name else "${base.name}.efdf"
                         indicator.checkCanceled()
                         preview = previews.write(PreviewKind.LIFTED, name, text)
                     }
@@ -352,7 +343,7 @@ private class CompilationPanel(private val project: Project) : Disposable {
         val selected = selected()
         val currentPath = selected?.let(::localPath)
         if (mode != Mode.MOD && currentPath == null) return
-        val files = CompilationFiles(root, unsaved())
+        val files = CompilationFiles(root, unsavedCompilationFiles())
         val entries = settings.snapshot()
         val pathTable = settings.pathTable
         val configuredInputs = configuredInputPaths(root, entries, pathTable)

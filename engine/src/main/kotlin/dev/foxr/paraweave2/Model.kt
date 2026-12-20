@@ -64,7 +64,7 @@ internal data class Location(val source: SourceFile, val offset: Int) {
     fun fail(message: String): Nothing = throw EngineFailure(diagnostic(message))
 }
 
-internal class EngineFailure(val diagnostic: Diagnostic) : RuntimeException(diagnostic.message)
+internal class EngineFailure(val diagnostic: Diagnostic, val existingTarget: Boolean = false) : RuntimeException(diagnostic.message)
 
 internal val identifier = Regex("[A-Za-z_][A-Za-z_0-9]*")
 internal val bareSuffix = Regex("(?:[A-Za-z_][A-Za-z_0-9]*|[0-9]+)")
@@ -88,10 +88,15 @@ internal data class KeyId(val name: String, val suffix: String? = null) {
 
 internal enum class ArrayKind { BRACES, BRACKETS }
 
-internal enum class PlacementSide(val directive: String) { BEFORE("&before"), AFTER("&after") }
+internal enum class PlacementKind(val directive: String) {
+    BEFORE("&before"), AFTER("&after"), FIRST("&position"), LAST("&position"),
+}
+
+internal const val singlePlacement = "A keyed object can have only one placement directive"
 
 internal data class FormalParameter(val defaultValue: Expr?)
 internal data class Definition(val parameters: Map<String, FormalParameter>, val body: Expr, val at: Location)
+internal data class MacroArgument(val name: String?, val value: Expr, val at: Location)
 
 internal sealed interface Expr {
     val at: Location
@@ -108,7 +113,7 @@ internal sealed interface Expr {
     data class Macro(
         val reference: String?,
         val name: String,
-        val arguments: Map<String, Expr>,
+        val arguments: List<MacroArgument>,
         override val at: Location,
     ) : Expr
 
@@ -119,7 +124,7 @@ internal sealed interface Expr {
 internal sealed interface Entry {
     val at: Location
 
-    data class Field(val key: Key, val operator: String, val value: Expr) : Entry {
+    data class Field(val key: Key, val operator: String, val value: Expr, val existing: Boolean = false) : Entry {
         override val at: Location get() = key.name.at
     }
 
@@ -143,25 +148,26 @@ internal sealed interface Entry {
     data class Keep(val keys: List<Key>, override val at: Location) : Entry
     data class KeepAll(val names: List<Name>, override val at: Location) : Entry
     data class Unique(val keys: List<Key>, override val at: Location) : Entry
-    data class Place(val side: PlacementSide, val anchor: Key, override val at: Location) : Entry {
-        fun inactiveWarning(): Diagnostic = at.diagnostic(
-            "'${side.directive}' is ignored without '&modifier_file'",
-            DiagnosticSeverity.WARNING,
-        )
-    }
+    data class Place(val kind: PlacementKind, val anchor: Key?, override val at: Location) : Entry
     data class Import(val ids: List<ImportId>, override val at: Location) : Entry
     data class Export(val id: String, override val at: Location) : Entry
     data class ModifierFile(val path: String, override val at: Location) : Entry
     data class Localization(val code: String, override val at: Location) : Entry
     data class OutputName(val stem: String, override val at: Location) : Entry
     data class GetObject(
-        val file: Expr,
+        val file: Expr?,
         val path: List<Key>,
         val rename: Key?,
         val overlay: Expr.Block?,
+        val all: Boolean,
+        val filter: ObjectFilter?,
         override val at: Location,
-    ) : Entry
+    ) : Entry {
+        val directive get() = if (all) "&get_object_all" else "&get_object"
+    }
 }
+
+internal data class ObjectFilter(val require: List<Key>, val exclude: List<Key>)
 
 internal data class ImportId(val id: String, val at: Location)
 

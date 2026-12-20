@@ -18,6 +18,54 @@ class EngineTest {
     }
 
     @Test
+    fun repeatTemplateWarningChecksParameterReferencesInCompleteTopLevelKeys() {
+        val input = source("""
+            normal = { nested = {} }
+            &repeat = {
+                items = [{ id = a field = naval } { id = b field = air }]
+                template = [
+                    { folder_tabs = { button%${'$'}{id} = { position = {} } } }
+                    { panel%${'$'}{index} = { position = {} &repeat = { items = [] template = { nested_repeat = {} } } } }
+                    { &use = { expanded = {} } scalar = yes values += [1] fixed%name = {} }
+                    { effect_flte_award_${'$'}{field}_tech_points = {} }
+                    { f"formatted_${'$'}{id}" = {} dynamic%f'${'$'}{id}' = {} }
+                    { "literal_${'$'}{id}" = {} f"escaped_${'$'}${'$'}{id}" = {} static_suffix%"${'$'}{id}" = {} }
+                ]
+            }
+        """)
+        val issues = ParaWeaveEngine.validateSyntax(input)
+        assertEquals(
+            listOf(
+                "folder_tabs", "nested_repeat", "expanded", "fixed%name",
+                "\"literal_${'$'}{id}\"", "f\"escaped_${'$'}${'$'}{id}\"", "static_suffix%\"${'$'}{id}\"",
+            ),
+            issues.map { input.text.substring(it.offset).substringBefore(' ') },
+        )
+        assertTrue(issues.all { it.severity == DiagnosticSeverity.WEAK_WARNING && "完整键应引用变量" in it.message })
+        val output = text(ParaWeaveEngine.compile(input))
+        assertTrue("effect_flte_award_naval_tech_points =" in output && "effect_flte_award_air_tech_points =" in output)
+
+        val same = source("""
+            &repeat = { items = [] template = { containerWindowType = {} } }
+        """)
+        assertEquals(1, ParaWeaveEngine.validateSyntax(same, setOf("containerWindowType")).size)
+    }
+
+    @Test
+    fun repeatTemplateWarningsDoNotInvalidateReferenceFiles() {
+        val reference = source("""
+            &export = "layouts"
+            &define = { build = { &repeat = { items = [{ id = a }] template = { layout = {} } } } }
+        """, "layouts.ref.efdf")
+        val issue = ParaWeaveEngine.validateReference(reference).single()
+        assertEquals(DiagnosticSeverity.WEAK_WARNING, issue.severity)
+        assertTrue(reference.text.substring(issue.offset).startsWith("layout ="))
+        assertTrue(ParaWeaveEngine.readReference(reference).diagnostics.isEmpty())
+        val body = source("&import = [\"layouts\"] &use = @layouts::build")
+        assertTrue(ParaWeaveEngine.compile(body, listOf(reference)).successful)
+    }
+
+    @Test
     fun modifierFileReusesOneNativeLiftAcrossAParallelBatch() {
         val root = Path.of("test-modifier").toAbsolutePath()
         val original = root.resolve("original.gui")
@@ -38,6 +86,157 @@ class EngineTest {
         assertTrue("x = 10" in text(result.files[0]))
         assertTrue("x = 15" in text(result.files[1]))
         assertTrue(result.files.all { "y = 20" in text(it) && it.modifierInputs == setOf(original) })
+    }
+
+    @Test
+    fun existingObjectsUseCompleteKeysAndRetainNormalMergeBehavior() {
+        val options = CompileOptions(virtualObjectKeys = { setOf("window", "button") }, readFile = {
+            "gui = { window = { name = main button = { name = close position = { x = 1 y = 2 } } } }"
+        })
+        val overlay = source("""
+            &modifier_file = "base.gui"
+            &define = { patch(id) = { button%${'$'}{id}: existing = { position = { x = 9 } } } }
+            gui = { window%main: existing = { &use = @patch(close) button%help = { name = help } } }
+        """, "patch.gui.efdf")
+        val output = text(ParaWeaveEngine.compile(overlay, options = options))
+        assertTrue("x = 9" in output && "y = 2" in output && "name = help" in output)
+        assertEquals(2, Regex("button =").findAll(output).count())
+        assertFalse("existing" in output)
+
+        val replacement = source("""
+            &modifier_file = "base.gui"
+            gui = { window%main: existing = { &replace = true name = main width = 40 } }
+        """, "patch.gui.efdf")
+        val replaced = text(ParaWeaveEngine.compile(replacement, options = options))
+        assertTrue("width = 40" in replaced)
+        assertFalse("button =" in replaced)
+    }
+
+    @Test
+    fun existingTargetErrorsReportTheCompletePathAndUseTheOriginalBase() {
+        val options = CompileOptions(virtualObjectKeys = { setOf("window", "button") }, readFile = {
+            """gui = {
+                window = { name = main button = { name = same } button = { name = same } scalar = yes list = [1] empty = {} }
+                window = { name = other button = { name = close } }
+            }"""
+        })
+        val samples = listOf(
+            Triple("button%close: existing = {}", "button%close", "was not found"),
+            Triple("button%same: existing = {}", "button%same", "is ambiguous"),
+            Triple("scalar = { child: existing = yes }", "scalar::child", "is not an object"),
+            Triple("list = { child: existing = yes }", "list::child", "is not an object"),
+            Triple("new = {} new: existing = {}", "new", "was not found"),
+            Triple("&replace = true empty: existing = {}", "empty", "after '&replace = true'"),
+            Triple("empty = &delete empty: existing = {}", "empty", "after '= &delete'"),
+            Triple("new_parent = { child: existing = &delete }", "new_parent::child", "was not found"),
+            Triple("new_array: existing += [2]", "new_array", "was not found"),
+        )
+        for ((body, key, reason) in samples) {
+            val overlay = source("""
+                &modifier_file = "base.gui"
+                gui = { window%main = { $body } }
+            """, "patch.gui.efdf")
+            val failure = ParaWeaveEngine.compile(overlay, options = options)
+            assertFalse(failure.successful)
+            val issue = failure.diagnostics.single()
+            assertTrue("gui::window%main::$key" in issue.message && reason in issue.message, issue.message)
+            assertEquals(listOf(issue), ParaWeaveEngine.validateExistingTargets(overlay, emptyList(), options))
+        }
+        val unqualified = source("&modifier_file = \"base.gui\" gui = { window%other = { button: existing = {} } }", "patch.gui.efdf")
+        assertTrue("gui::window%other::button was not found" in ParaWeaveEngine.compile(unqualified, options = options)
+            .diagnostics.single().message)
+    }
+
+    @Test
+    fun existingErrorsIdentifyReplacementAndDeletionOfAncestorsAndTemplateMembers() {
+        val base = "panel = { child = { width = 1 } }"
+        val options = CompileOptions(readFile = { base })
+        val cases = listOf(
+            "panel = { &replace = true child = { width: existing = 2 } }" to "&replace = true",
+            "panel = { &replace = true } panel = { child = { width: existing = 2 } }" to "&replace = true",
+            "panel = &delete panel = { child = { width: existing = 2 } }" to "= &delete",
+            "panel = &delete panel = {} panel = { child = { width: existing = 2 } }" to "= &delete",
+            "panel = { &use = { child = &delete child = { width: existing = 2 } } }" to "= &delete",
+            "panel = { &use = { child = &delete } child = { width: existing = 2 } }" to "= &delete",
+            "panel = { &replace = true &use = { child = { width: existing = 2 } } }" to "&replace = true",
+        )
+        for ((patch, cause) in cases) {
+            val overlay = source("&modifier_file = \"base.txt\" $patch")
+            val issue = ParaWeaveEngine.compile(overlay, options = options).diagnostics.single()
+            assertTrue("panel::child::width" in issue.message && "after '$cause'" in issue.message, issue.message)
+            assertEquals(listOf(issue), ParaWeaveEngine.validateExistingTargets(overlay, emptyList(), options))
+        }
+
+        val fragment = source("&modifier_file = \"base.txt\" panel = { &use = { &replace = true child: existing = { width = 2 } } }")
+        assertTrue("width = 2" in text(ParaWeaveEngine.compile(fragment, options = options)))
+
+        val overlay = source("&modifier_file = \"base.txt.efdf\" panel = { child: existing = {} }")
+        for (operation in listOf("&replace = true", "child = &delete")) {
+            val layered = CompileOptions(readFile = { path ->
+                if (path.fileName.toString() == "base.txt.efdf") {
+                    "&modifier_file = \"original.txt\" panel = { $operation }"
+                } else base
+            })
+            val issue = ParaWeaveEngine.compile(overlay, options = layered).diagnostics.single()
+            assertTrue("panel::child was not found" in issue.message, issue.message)
+        }
+    }
+
+    @Test
+    fun existingMarkerSupportsEfdfBasesAndRequiresAModifier() {
+        val overlay = source("""&modifier_file = "base.txt.efdf" "outer::name" = { "inner%name": existing = { x = 2 } }""")
+        val options = CompileOptions(readFile = { """"outer::name" = { "inner%name" = { y = 1 } }""" })
+        assertTrue("y = 1" in text(ParaWeaveEngine.compile(overlay, options = options)))
+        val missing = ParaWeaveEngine.compile(overlay, options = options.copy(readFile = { """"outer::name" = {}""" }))
+        assertTrue("\"outer::name\"::\"inner%name\" was not found" in missing.diagnostics.single().message)
+
+        assertTrue("requires an '&modifier_file'" in ParaWeaveEngine.validateSyntax(source("item: existing = {}")).single().message)
+        val header = "&modifier_file = \"base.txt\" "
+        for (entry in listOf("item: existing = []", "item: existing = &delete", "item: existing += [2]", "item: existing > 4")) {
+            assertTrue(ParaWeaveEngine.validateSyntax(source(header + entry)).isEmpty(), entry)
+        }
+        assertTrue(ParaWeaveEngine.validateSyntax(source("item:existing = yes")).isEmpty())
+    }
+
+    @Test
+    fun existingMembersMayBeDeletedRetypedAndAppendedUnderAnUnmarkedParent() {
+        val options = CompileOptions(virtualObjectKeys = { setOf("iconType") }, readFile = {
+            """guiTypes = { panel = {
+                iconType = { name = experience_bg }
+                remove = yes width = 10 to_object = no to_scalar = { inner = 1 }
+                tags = [a] level > 3 limit = {}
+            } }"""
+        })
+        val overlay = source("""
+            &modifier_file = "base.gui"
+            guiTypes = { panel = {
+                iconType%experience_bg: existing = &delete
+                remove: existing = &delete
+                width: existing = 20
+                to_object: existing = { x = 1 }
+                to_scalar: existing = no
+                to_scalar: existing = [first]
+                to_scalar: existing += [second]
+                tags: existing += [b]
+                &repeat = { items = [{ value = c } { value = d }] template = { tags: existing += [${'$'}{value}] } }
+                level: existing >= 4
+                limit: existing = (1 2)
+            } }
+        """, "patch.gui.efdf")
+        val result = text(ParaWeaveEngine.compile(overlay, options = options))
+        assertFalse("experience_bg" in result || "remove =" in result)
+        assertTrue("width = 20" in result && "to_object = {" in result && "x = 1" in result)
+        assertTrue("to_scalar = [first second]" in result && "tags = [a b c d]" in result)
+        assertTrue("level >= 4" in result && "limit = { 1 2 }" in result)
+
+        for ((entry, message) in listOf(
+            "width: existing += [1]" to "requires an array on the left",
+            "tags: existing += (1)" to "requires the same array type",
+            "tags: existing += 1" to "requires an array on the right",
+        )) {
+            val failure = ParaWeaveEngine.compile(source("&modifier_file = \"base.gui\" guiTypes = { panel = { $entry } }"), options = options)
+            assertTrue(message in failure.diagnostics.single().message)
+        }
     }
 
     @Test
@@ -75,7 +274,7 @@ class EngineTest {
     fun modifierFileCompilesEfdfDirectlyAndAcceptsAnInMemoryBaseInTheBatch() {
         val root = Path.of("test-modifier").toAbsolutePath()
         val base = SourceFile(root.resolve("base.txt.efdf").toString(), """
-            &define: { width() = 21 }
+            &define = { width() = 21 }
             mount = [1 2]
             gui = { width = @width height = 9 }
         """.trimIndent())
@@ -184,7 +383,7 @@ class EngineTest {
         assertTrue("modifier%2" in lifted)
         assertTrue("list = (" in lifted)
         assertTrue("unit%1 = &bare" in lifted)
-        assertTrue("&bare: {" in lifted)
+        assertTrue("&bare = {" in lifted)
         val compiled = text(ParaWeaveEngine.compile(source(lifted)))
         assertTrue("@width = 30" in compiled)
         assertTrue("width = @width" in compiled)
@@ -208,7 +407,7 @@ class EngineTest {
     }
 
     @Test
-    fun patchMatchesNamedControlsAndPreservesOtherProperties() {
+    fun modifierMatchesNamedControlsAndPreservesOtherProperties() {
         val original = source("""
             guiTypes = {
                 buttonType = {
@@ -221,11 +420,12 @@ class EngineTest {
             }
         """, "original.gui")
         val overlay = source("""
+            &modifier_file = "original.gui"
             guiTypes = {
                 buttonType%close = {
                     position = { x = 240 }
                     list += (fresh new)
-                    style = { &replace: true clean = yes }
+                    style = { &replace = true clean = yes }
                     tooltip = &delete
                 }
             }
@@ -233,7 +433,11 @@ class EngineTest {
 
         val forced = setOf("buttonType")
         assertTrue("buttonType%close" in text(ParaWeaveEngine.lift(original, forced)))
-        val patched = text(ParaWeaveEngine.patch(original, overlay, forceVirtualKeys = forced))
+        fun compileWithBase(base: SourceFile): String = text(ParaWeaveEngine.compile(
+            overlay,
+            options = CompileOptions(forceVirtualKeys = forced, readFile = { base.text }),
+        ))
+        val patched = compileWithBase(original)
         assertTrue("x = 240" in patched)
         assertTrue("y = 30" in patched)
         assertTrue("name = \"close\"" in patched)
@@ -244,7 +448,7 @@ class EngineTest {
         assertFalse("tooltip" in patched)
 
         val reordered = source(original.text.replace("guiTypes = {", "guiTypes = { buttonType = { name = open }"))
-        val reorderedPatch = text(ParaWeaveEngine.patch(reordered, overlay, forceVirtualKeys = forced))
+        val reorderedPatch = compileWithBase(reordered)
         assertTrue("name = open" in reorderedPatch)
         assertEquals(1, "x = 240".toRegex().findAll(reorderedPatch).count())
     }
@@ -257,8 +461,8 @@ class EngineTest {
             config = { fresh = 2 }
             "&delete" = literal
             "button%old" = literal
-            &use: { button%old = generated button%new = kept }
-            &delete: [button%old]
+            &use = { button%old = generated button%new = kept }
+            &delete = [button%old]
         """))
         val output = text(result)
         assertFalse("old = 1" in output)
@@ -272,19 +476,19 @@ class EngineTest {
     @Test
     fun referencesAreExplicitAndLocalDefinitionsStayLexical() {
         val reference = source("""
-            &export: "ship_templates"
-            &define: {
+            &export = "ship_templates"
+            &define = {
                 local() = 4
                 entry(id) = { modifier%${'$'}{id} = { factor = @local tag = f"${'$'}{id}" } }
             }
         """, "ship_templates.ref.efdf")
 
         val efdf = source("""
-            &import: ["ship_templates"]
+            &import = ["ship_templates"]
             group = {
-                &define: { local() = yes }
+                &define = { local() = yes }
                 inner = { enabled = @local }
-                &repeat: {
+                &repeat = {
                     items = ({ id = small } { id = large })
                     template = @ship_templates::entry(id = ${'$'}{id})
                 }
@@ -297,7 +501,7 @@ class EngineTest {
         assertFalse(ParaWeaveEngine.compile(efdf).successful)
         assertFalse(ParaWeaveEngine.compile(source("other = @local"), listOf(reference)).successful)
         assertFalse(ParaWeaveEngine.compile(source("other = @ship_templates::local"), listOf(reference)).successful)
-        assertFalse(ParaWeaveEngine.compile(source("box = { &define: { hidden() = 1 } } other = @hidden")).successful)
+        assertFalse(ParaWeaveEngine.compile(source("box = { &define = { hidden() = 1 } } other = @hidden")).successful)
     }
 
     @Test
@@ -383,8 +587,8 @@ class EngineTest {
     fun templateReplaceIsLocalAndRepeatArraysRetainTemplateOrder() {
         val result = text(ParaWeaveEngine.compile(source("""
             untouched = yes
-            &use: { before = no &replace: true after = yes }
-            &repeat: {
+            &use = { before = no &replace = true after = yes }
+            &repeat = {
                 items = ({ id = A } { id = B })
                 template = ({ ${'$'}{id}_first = yes } { ${'$'}{id}_second = yes })
             }
@@ -414,6 +618,24 @@ class EngineTest {
     }
 
     @Test
+    fun rejectsColonAssignmentsInEfdfFilesAndHeaders() {
+        val expected = "Use '=' for EFDF assignment"
+        for (input in listOf(
+            "&define: { value() = 1 }",
+            "box = { &bare: { x = 1 } }",
+            "&get_object = { file: \"base.txt\" path = box }",
+            "field : 1",
+        )) {
+            val result = ParaWeaveEngine.compile(source(input))
+            assertEquals(expected, result.diagnostics.single().message, input)
+        }
+        assertEquals(expected, ParaWeaveEngine.readReference(source("""&export: "module" """, "module.ref.efdf"))
+            .diagnostics.single().message)
+        assertEquals(expected, ParaWeaveEngine.resolveModifierInput(source("""&modifier_file: "base.txt" """))
+            .diagnostics.single().message)
+    }
+
+    @Test
     fun arraysAreTypedAndCanExtendAnEmptyNativeBlock() {
         val compiled = text(ParaWeaveEngine.compile(source("mount = () mount += (1 2) mount += ()")))
         assertEquals("mount = { 1 2 }\n", compiled)
@@ -421,16 +643,19 @@ class EngineTest {
         assertFalse(ParaWeaveEngine.compile(source("mount = () mount += {}")).successful)
         assertEquals(
             "mount = { 3 }\n",
-            text(ParaWeaveEngine.patch(source("mount = {}"), source("mount += (3)"))),
+            text(ParaWeaveEngine.compile(
+                source("""&modifier_file = "base.txt" mount += (3)"""),
+                options = CompileOptions(readFile = { "mount = {}" }),
+            )),
         )
     }
 
     @Test
     fun bracketArraysCanDriveGenerationAlongsidePdxArrays() {
         val compiled = text(ParaWeaveEngine.compile(source("""
-            &define: { rows() = [{ id = first } { id = second }] }
-            &use: [{ ready = yes } { active = yes }]
-            &repeat: {
+            &define = { rows() = [{ id = first } { id = second }] }
+            &use = [{ ready = yes } { active = yes }]
+            &repeat = {
                 items = @rows
                 template = [{ ${'$'}{id} = (1 2) }]
             }
@@ -468,7 +693,7 @@ class EngineTest {
     @Test
     fun parameterReferencesKeepTypesAndPercentOnlySplitsKeys() {
         val compiled = text(ParaWeaveEngine.compile(source("""
-            &define: {
+            &define = {
                 make(id, entries, label) = {
                     ${'$'}{id}_entry = ${'$'}{entries}
                     animation%${'$'}{id} = f"start_${'$'}{id}"
@@ -477,7 +702,7 @@ class EngineTest {
                     "literal%name" = yes
                 }
             }
-            &use: @make(id = idle, entries = (1 2), label = "two words")
+            &use = @make(id = idle, entries = (1 2), label = "two words")
         """)))
         assertTrue("idle_entry = { 1 2 }" in compiled)
         assertTrue("animation = \"start_idle\"" in compiled)
@@ -533,7 +758,6 @@ class EngineTest {
     @Test
     fun signaturesValidateCallsAndKeepNestedArgumentsExplicit() {
         val diagnostics = mapOf(
-            "&define = { entry = 1 }" to "signature",
             "&define = { entry(x, x) = 1 }" to "Duplicate parameter",
             "&define = { entry(x = @other) = 1 }" to "literal",
             "&define = { entry(x) = ${'$'}{x = 1} }" to "signature",
@@ -559,6 +783,65 @@ class EngineTest {
         assertTrue("enabled = yes" in compiled)
         assertTrue("values = { 1 2 }" in compiled)
         assertTrue("explicit_empty = {}" in compiled)
+    }
+
+    @Test
+    fun positionalAndNamedArgumentsUseTheSameSignature() {
+        val reference = source("""
+            &export = "ships"
+            &define = {
+                default_speed = 15
+                build(id, cost = 8, roles = (escort)) = {
+                    name = ${'$'}{id}
+                    cost = ${'$'}{cost}
+                    roles = ${'$'}{roles}
+                }
+            }
+        """, "ship.ref.efdf")
+        val compiled = text(ParaWeaveEngine.compile(source("""
+            &import = ["ships"]
+            &define = { cost() = 12 values = [patrol scout] }
+            default_speed = @ships::default_speed()
+            local_values = @values
+            positional = @ships::build(scout, @cost, (patrol))
+            mixed = @ships::build(escort, roles = @values,)
+        """), listOf(reference)))
+        assertEquals("""
+            default_speed = 15
+            local_values = [patrol scout]
+            positional = {
+                name = scout
+                cost = 12
+                roles = { patrol }
+            }
+            mixed = {
+                name = escort
+                cost = 8
+                roles = [patrol scout]
+            }
+        """.trimIndent() + "\n", compiled)
+    }
+
+    @Test
+    fun mixedArgumentsAndDuplicateDefinitionsReportTheirErrors() {
+        val diagnostics = mapOf(
+            "&define = { f(id, cost) = 1 } out = @f(id = scout, 2)" to "Positional arguments must precede named arguments",
+            "&define = { f(id) = 1 } out = @f(scout, id = escort)" to "Duplicate argument 'id'",
+            "&define = { f = 1 } out = @f(scout)" to "Too many positional arguments",
+            "&define = { f = 1 f() = 2 }" to "Duplicate definition 'f'",
+            "&define = { f = 1 } &define = { f(id) = 2 }" to "Duplicate definition 'f'",
+            "&define = { f(id) = 1 } inner = { &define = { f = 2 } out = @f(id = scout) }" to "Unknown argument 'id'",
+        )
+        for ((input, expected) in diagnostics) {
+            val diagnostic = ParaWeaveEngine.compile(source(input)).diagnostics.single()
+            assertTrue(expected in diagnostic.message, diagnostic.toString())
+        }
+        val shadowed = text(ParaWeaveEngine.compile(source(
+            "&define = { f(id) = ${'$'}{id} } inner = { &define = { f = 2 } out = @f } out = @f(scout)",
+        )))
+        assertEquals("inner = {\n    out = 2\n}\nout = scout\n", shadowed)
+        assertTrue(ParaWeaveEngine.validateSyntax(source("&define = { f = 1 } &define = { f(id) = 2 }"))
+            .single().message.contains("Duplicate definition"))
     }
 
     @Test
@@ -787,18 +1070,51 @@ class EngineTest {
     }
 
     @Test
-    fun objectInsertionWarningsDoNotPreventOrdinaryCompilation() {
+    fun ordinaryCompilationOrdersFirstAndLastGroupsAroundVisibleFields() {
         val input = source("""
-            badge = { &after = ${'$'}{unbound} id = 1 }
-            hint = { &before = missing id = 2 }
+            layout = {
+                title = "Fleet"
+                footer = { &position = last }
+                panel = { &after = title }
+                header = { &position = first }
+                after_header = { &after = header }
+                before_footer = { &before = footer }
+                &repeat = {
+                    items = [{ id = second } { id = third }]
+                    template = { section%${'$'}{id} = { &position = last name = ${'$'}{id} } }
+                }
+                hints = [one]
+                alerts = { &before = hints }
+                leading = { &position = first }
+                tail = { &after = section%third }
+            }
         """)
         val result = ParaWeaveEngine.compile(input)
-        assertEquals("badge = {\n    id = 1\n}\nhint = {\n    id = 2\n}\n", text(result))
-        assertEquals(2, result.diagnostics.size)
-        assertEquals(result.diagnostics, ParaWeaveEngine.validateSyntax(input))
-        assertTrue(result.diagnostics.all { it.severity == DiagnosticSeverity.WARNING && "&modifier_file" in it.message })
-        val batch = ParaWeaveEngine.compileAll(listOf(input))
-        assertEquals(result, batch.files.single())
+        val output = text(result)
+        assertEquals(
+            listOf("header", "after_header", "leading", "title", "panel", "alerts", "hints",
+                "before_footer", "footer", "section", "section", "tail"),
+            Regex("^    (\\w+) = ", RegexOption.MULTILINE).findAll(output).map { it.groupValues[1] }.toList(),
+        )
+        assertTrue(output.indexOf("name = second") in 0 until output.indexOf("name = third"))
+        assertTrue(result.diagnostics.isEmpty())
+        assertEquals(result, ParaWeaveEngine.compileAll(listOf(input)).files.single())
+    }
+
+    @Test
+    fun placementAroundScalarAndArrayFieldsInModifierUsesTheirCompleteKey() {
+        val options = CompileOptions(readFile = { "scalar = 1 names = [first] names = [second]" })
+        val result = ParaWeaveEngine.compile(source("""
+            &modifier_file = "original.gui"
+            ending = { &position = last }
+            after_second = { &after = names%2 }
+            before_scalar = { &before = scalar }
+            leading = { &position = first }
+        """), options = options)
+        assertEquals(
+            "leading = {}\nbefore_scalar = {}\nscalar = 1\nnames = [first]\nnames = [second]\nafter_second = {}\nending = {}\n",
+            text(result),
+        )
     }
 
     @Test
@@ -808,11 +1124,12 @@ class EngineTest {
             "new = { &before = missing }" to "missing or deleted",
             "new = { &after = anchor } &delete = [anchor]" to "missing or deleted",
             "new = { &before = item%repeated }" to "Ambiguous insertion anchor",
-            "new = { &before = scalar }" to "must be an object",
-            "anchor = { &before = item%repeated_1 }" to "Only new objects",
             "new = { &before = other } other = { &after = new }" to "Cyclic object insertion",
-            "new = { &before = anchor &after = anchor }" to "only one",
+            "new = { &before = anchor &position = first }" to "only one",
+            "new = { &position = middle }" to "requires 'first' or 'last'",
             "list = [{ &before = anchor }]" to "belongs inside a keyed object",
+            "list = [{ &position = last }]" to "belongs inside a keyed object",
+            "&position = first" to "belongs inside a keyed object",
         )
         for ((body, reason) in cases) {
             val input = source("&modifier_file = \"original.gui\"\n$body")
@@ -822,6 +1139,41 @@ class EngineTest {
             assertEquals(DiagnosticSeverity.ERROR, issue.severity)
             assertEquals(2, issue.line)
             assertTrue(reason in issue.message, "$body: ${issue.message}")
+        }
+    }
+
+    @Test
+    fun inheritedObjectsCanBeReorderedAfterBulkModificationAndFinalMemberSelection() {
+        val options = CompileOptions(readFile = { "org_a = { icon = a visible = { old = yes } tail = {} } org_b = { icon = b }" })
+        val result = ParaWeaveEngine.compile(source("""
+            &modifier_file = "original.txt"
+            &get_object_all = { with = { visible = { &position = first &replace = true always = no } } }
+            org_a = { tail = { &before = icon } }
+            org_b = { &position = first }
+        """), options = options)
+        assertEquals(
+            "org_b = {\n    visible = {\n        always = no\n    }\n    icon = b\n}\n" +
+                "org_a = {\n    visible = {\n        always = no\n    }\n    tail = {}\n    icon = a\n}\n",
+            text(result),
+        )
+
+        val filtered = ParaWeaveEngine.compile(source("""
+            &modifier_file = "original.txt"
+            org_a = { visible = { &after = tail } &keep = [visible icon] }
+        """), options = options)
+        assertTrue("missing or deleted" in filtered.diagnostics.single().message)
+    }
+
+    @Test
+    fun standalonePlacementReportsMissingAndFilteredAnchors() {
+        for (body in listOf(
+            "entry = { &before = missing }",
+            "title = yes entry = { &after = title } &delete = [title]",
+            """title = "Title" entry = { &after = title } &keep = [entry]""",
+        )) {
+            val result = ParaWeaveEngine.compile(source(body))
+            assertFalse(result.successful)
+            assertTrue("missing or deleted" in result.diagnostics.single().message)
         }
     }
 
@@ -865,8 +1217,8 @@ class EngineTest {
     fun resolvesModifierHeaderWithoutValidatingOrReadingTheBodyOrBase() {
         val root = Path.of("test-header").toAbsolutePath()
         val overlay = source("""
-            &import = ["unavailable"]
             &modifier_file = "!{vanilla}/interface/original.gui"
+            &import = ["unavailable"]
             incomplete = {
         """, root.resolve("overlay.gui.efdf").toString())
         val result = ParaWeaveEngine.resolveModifierInput(overlay, mapOf("vanilla" to root))
@@ -948,7 +1300,7 @@ class EngineTest {
     @Test
     fun anEmptyKeepFiltersNamedFieldsAndReplaceClearsTheFilter() {
         for (directive in listOf("keep", "keep_all")) {
-            val input = source("block = { excluded = yes &$directive = [] &bare: { id = retained } }")
+            val input = source("block = { excluded = yes &$directive = [] &bare = { id = retained } }")
             assertEquals("block = {\n    {\n        id = retained\n    }\n}\n", text(ParaWeaveEngine.compile(input)))
             val reset = source("block = { &$directive = [] &replace = true retained = yes }")
             assertEquals("block = {\n    retained = yes\n}\n", text(ParaWeaveEngine.compile(reset)))
@@ -993,6 +1345,22 @@ class EngineTest {
     }
 
     @Test
+    fun outputNamePreservesSpacesInsideQuotedStem() {
+        val pdx = source("&output_name = \"RAJ_GOE_organization \"\nentry = yes", "original.txt.efdf")
+        assertEquals("RAJ_GOE_organization .txt", ParaWeaveEngine.readOutputFile(pdx).name)
+        assertEquals("RAJ_GOE_organization .txt", ParaWeaveEngine.compile(pdx).outputName)
+
+        val loc = source("&loc = \"english\" &output_name = \"frontier \" ENTRY = \"text\"", "original.yml.efdf")
+        assertEquals("frontier _l_english.yml", ParaWeaveEngine.readOutputFile(loc).name)
+        assertEquals("frontier _l_english.yml", ParaWeaveEngine.compile(loc).outputName)
+        val leading = source("&output_name = \" leading\"", "original.txt.efdf")
+        assertTrue("must not start with whitespace" in ParaWeaveEngine.compile(leading).diagnostics.single().message)
+        val extensionless = source("&output_name = \"trailing \"", "original.efdf")
+        assertTrue("output has no extension" in ParaWeaveEngine.readOutputFile(extensionless).diagnostics.single().message)
+        assertFalse(ParaWeaveEngine.compile(source("&output_name = \"   \"", "original.txt.efdf")).successful)
+    }
+
+    @Test
     fun localizationRejectsInvalidHeadersNonTextAndDuplicateOutputKeys() {
         val cases = listOf(
             "entry = \"x\"" to "requires '&loc'",
@@ -1006,7 +1374,76 @@ class EngineTest {
             assertTrue(message in compiled.diagnostics.single().message, compiled.diagnostics.toString())
         }
         assertFalse(ParaWeaveEngine.compile(source("&loc = \"english\"", "demo.txt.efdf")).successful)
-        assertFalse(ParaWeaveEngine.lift(source("l_english:\n k: \"x\"", "demo.yml")).successful)
+    }
+
+    @Test
+    fun liftsHoi4LocalizationBackToItsOriginalOutputName() {
+        val original = source("\uFEFF" + """
+            # Fleet help
+            l_simp_chinese:
+             FLEET.title:17 "舰队 §H${'$'}FLEET${'$'}§! # [GetName]" # title
+             FLEET-desc: "Line 1\n\"Line 2\" C:\\Fleet"
+             FLEET_QUOTE: "The "Main Fleet" is ready"
+             FLEET_EMPTY:0 ""
+        """.trimIndent().replace("\n", "\r\n"), "localisation/fleet_l_simp_chinese.yml")
+        val lifted = ParaWeaveEngine.lift(original)
+        val efdf = text(lifted)
+        assertEquals("fleet.yml.efdf", lifted.outputName)
+        assertTrue("&loc = \"simp_chinese\"" in efdf)
+        assertTrue("# Fleet help" in efdf && "# title" in efdf)
+        val compiled = ParaWeaveEngine.compile(source(efdf, requireNotNull(lifted.outputName)))
+        assertEquals("fleet_l_simp_chinese.yml", compiled.outputName)
+        assertEquals("\uFEFF" + """
+            l_simp_chinese:
+             FLEET.title: "舰队 §H${'$'}FLEET${'$'}§! # [GetName]"
+             FLEET-desc: "Line 1\n\"Line 2\" C:\\Fleet"
+             FLEET_QUOTE: "The \"Main Fleet\" is ready"
+             FLEET_EMPTY: ""
+        """.trimIndent() + "\n", text(compiled))
+    }
+
+    @Test
+    fun rejectsLocalizationThatCannotBeRepresentedInOneEfdfFile() {
+        val cases = listOf(
+            "KEY: \"text\"" to "language header",
+            "l_english:\n KEY: plain YAML" to "localization entry",
+            "l_english:\n KEY: \"one\"\n KEY: \"two\"" to "Duplicate HOI4 localization key",
+            "l_english:\n KEY: \"one\"\nl_french:\n KEY: \"deux\"" to "one HOI4 localization language",
+        )
+        for ((contents, message) in cases) {
+            val result = ParaWeaveEngine.lift(source(contents, "invalid.yml"))
+            assertFalse(result.successful)
+            assertTrue(message in result.diagnostics.single().message)
+        }
+    }
+
+    @Test
+    fun outputMetadataIsReadWithoutTokenizingAnIncompleteBody() {
+        val header = """&loc = "simp_chinese" &output_name = "frontier" """
+        for (body in listOf("&", "&define = {\n&", "&define = {}\n&\n# comment", "\"unfinished")) {
+            val source = source("\uFEFF# metadata\n{\n$header\n$body", "localisation/sources.yml.efdf")
+            val output = ParaWeaveEngine.readOutputFile(source)
+            assertEquals("frontier_l_simp_chinese.yml", output.name, body)
+            assertTrue(output.diagnostics.isEmpty(), body)
+            assertFalse(ParaWeaveEngine.compile(source).successful, body)
+        }
+        val base = ParaWeaveEngine.resolveModifierInput(source("&modifier_file = \"base.gui\"\n&"))
+        assertEquals("base.gui", base.path?.fileName?.toString())
+        assertTrue(base.diagnostics.isEmpty())
+
+        val invalid = ParaWeaveEngine.readOutputFile(source("&loc = \"english\" &output_name = \"", "sources.yml.efdf"))
+        assertNull(invalid.name)
+        assertEquals("Unclosed string", invalid.diagnostics.single().message)
+    }
+
+    @Test
+    fun metadataMustPrecedeDefinitionsImportsAndFields() {
+        for (body in listOf("&define = {}", "&import = []", "name = \"main\"")) {
+            for (directive in listOf("&loc", "&output_name", "&modifier_file")) {
+                val input = source("$body $directive = \"english\"", "sources.yml.efdf")
+                assertTrue("data file header" in ParaWeaveEngine.validateSyntax(input).single().message)
+            }
+        }
     }
 
     @Test
@@ -1068,5 +1505,123 @@ class EngineTest {
         assertTrue("not found" in ParaWeaveEngine.compile(invalid, options = options).diagnostics.single().message)
         val loop = source("root = { &get_object = { file = \"fixture.efdf\" path = root } }")
         assertTrue("Cyclic '&get_object'" in ParaWeaveEngine.compile(loop).diagnostics.single().message)
+    }
+
+    @Test
+    fun getObjectAllSelectsDirectObjectMembersByAnyMemberType() {
+        val original = """
+            title = test values = [x] other = { x }
+            a = { allowed = {} icon = a tags = [x] marker }
+            b = { allowed = yes icon = b tags = (x) marker }
+            c = { allowed = {} icon = c tags = [x] marker blocked = no }
+            d = { nested = { allowed = {} icon = d tags = [x] marker } }
+        """.trimIndent()
+        val options = CompileOptions(readFile = { original })
+        val input = source("""
+            &get_object_all = {
+                file = "base.txt"
+                filter = { require = [allowed icon tags marker] exclude = [blocked] }
+                with = { cost = 2 }
+            }
+        """)
+        val output = text(ParaWeaveEngine.compile(input, options = options))
+        assertTrue(output.startsWith("a = {") && "\nb = {" in output)
+        assertEquals(2, Regex("cost = 2").findAll(output).count())
+        assertEquals(listOf("a = {", "b = {"), output.lineSequence().filter { it.isNotEmpty() && it.first() != ' ' && it != "}" }.toList())
+
+        val nestedOptions = CompileOptions(readFile = { "pack = { $original }" })
+        val nested = source("""&get_object_all = { file = "base.txt" path = pack filter = { require = [allowed] } }""")
+        assertTrue("c = {" in text(ParaWeaveEngine.compile(nested, options = nestedOptions)))
+        val empty = source("""&get_object_all = { file = "base.txt" filter = { require = [missing] } }""")
+        assertEquals("", text(ParaWeaveEngine.compile(empty, options = options)))
+    }
+
+    @Test
+    fun getObjectAllReadsExplicitEfdfObjectsAndEvaluatesTheirBodiesInTheCaller() {
+        val options = CompileOptions(readFile = { """
+            scalar = yes array = []
+            item_${'$'}{id} = { allowed = {} rank = @rank }
+            skip = { blocked = true }
+            &repeat = { items = [] template = { generated = {} } }
+        """.trimIndent() })
+        val caller = source("""
+            &define = { rank = 3 }
+            &repeat = { items = [{ id = a } { id = b }] template = {
+                &get_object_all = { file = "source.efdf" filter = { require = [allowed] } with = { added = yes } }
+            } }
+        """)
+        val output = text(ParaWeaveEngine.compile(caller, options = options))
+        assertTrue("item_a = {" in output && "item_b = {" in output)
+        assertEquals(2, Regex("rank = 3").findAll(output).count())
+        assertFalse("generated =" in output || "skip =" in output || "scalar =" in output)
+    }
+
+    @Test
+    fun modifierObjectQueriesUseTheLoadedBaseAndUpdateSameLevelObjectsInPlace() {
+        val options = CompileOptions(readFile = { """
+            pack = { a = { allowed = {} width = 1 tags = [old] } b = { allowed = {} width = 2 } c = { allowed = {} } d = { allowed = {} } }
+        """.trimIndent() })
+        val overlay = source("""
+            &modifier_file = "base.txt"
+            pack = {
+                a = { width = 9 tags += [first] }
+                b = &delete
+                c = no
+                added = { allowed = {} }
+                &get_object_all = { path = pack filter = { require = [allowed] } with = { enabled = yes } }
+                &get_object = { path = pack::a with = { tags += [second] } }
+                &get_object_all = { file = "base.txt" path = pack with = { marker = yes } }
+            }
+            copies = { &get_object_all = { path = pack with = { copied = yes } } }
+            &get_object = { path = pack::a rename = copy_a }
+        """)
+        val output = text(ParaWeaveEngine.compile(overlay, options = options))
+        val pack = output.substringBefore("\ncopies =")
+        assertTrue("width = 9" in pack && "tags = [old first second]" in pack)
+        assertTrue("\n    b = {" in pack && "\n    c = {" in pack)
+        assertEquals(4, Regex("enabled = yes").findAll(pack).count())
+        assertEquals(4, Regex("marker = yes").findAll(pack).count())
+        assertEquals(4, Regex("copied = yes").findAll(output).count())
+        assertTrue("copy_a = {" in output && "width = 1" in output)
+
+        val efdfBase = CompileOptions(readFile = { "&repeat = { items = [{ id = a } { id = b }] template = { item_${'$'}{id} = { rank = 1 } } }" })
+        val root = source("""&modifier_file = "base.efdf" item_a = { rank = 9 } &get_object_all = { with = { added = yes } }""")
+        val rootOutput = text(ParaWeaveEngine.compile(root, options = efdfBase))
+        assertTrue("item_a = {\n    rank = 9" in rootOutput)
+        assertEquals(2, Regex("added = yes").findAll(rootOutput).count())
+    }
+
+    @Test
+    fun modifierObjectQueriesFollowSequentialReplaceAndDeleteRules() {
+        val options = CompileOptions(readFile = { "a = { width = 1 } b = { width = 2 }" })
+        fun compile(body: String) = text(ParaWeaveEngine.compile(source("&modifier_file = \"base.txt\" $body"), options = options))
+
+        val restored = compile("a = &delete b = no &get_object_all = {}")
+        assertEquals("a = {\n    width = 1\n}\nb = {\n    width = 2\n}\n", restored)
+        val single = compile("a = &delete &get_object = { path = a with = { width = 9 } } a: existing = { active = yes }")
+        assertTrue("a = {\n    width = 9\n    active = yes" in single)
+        assertFalse("a =" in compile("&get_object_all = {} a = &delete"))
+        assertEquals(restored, compile("&replace = true &get_object_all = {}"))
+        assertEquals("", compile("&get_object_all = {} &replace = true"))
+        assertFalse("a =" in compile("&delete = [a] &get_object_all = {}"))
+        assertFalse("b =" in compile("&keep = [a] &get_object_all = {}"))
+        assertEquals(restored, compile("a = &delete &use = { &get_object = { path = a } }"))
+        assertTrue("width = 7" in compile("a = { width = 7 } &get_object = { path = a }"))
+    }
+
+    @Test
+    fun getObjectAllValidatesSourcePathAndItsOwnMembers() {
+        for ((code, message) in listOf(
+            "&get_object_all = {}" to "requires a 'file' member",
+            "&get_object = { file = \"base.txt\" }" to "requires a 'path' member",
+            "&get_object_all = { file = \"base.txt\" rename = x }" to "does not support 'rename'",
+            "&get_object = { file = \"base.txt\" path = x filter = {} }" to "does not support 'filter'",
+            "&get_object_all = { file = \"base.txt\" filter = { invalid = [] } }" to "Unknown 'filter' member",
+            "&get_object_all = { file = \"base.txt\" filter = { require = [] require = [] } }" to "Duplicate 'filter' member",
+        )) {
+            assertTrue(message in ParaWeaveEngine.validateSyntax(source(code)).single().message, code)
+        }
+        val scalarPath = source("""&get_object_all = { file = "base.txt" path = scalar }""")
+        assertTrue("is not an object" in ParaWeaveEngine.compile(scalarPath, options = CompileOptions(readFile = { "scalar = yes" })).diagnostics.single().message)
     }
 }

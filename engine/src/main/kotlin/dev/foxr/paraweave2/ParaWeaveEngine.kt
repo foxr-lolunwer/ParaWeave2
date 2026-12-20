@@ -14,8 +14,14 @@ object ParaWeaveEngine {
         original: SourceFile,
         forceVirtualKeys: Set<String> = emptySet(),
         virtualObjectKeys: Set<String> = emptySet(),
-    ): EngineResult = result {
-        render(liftOriginal(original, forceVirtualKeys, virtualObjectKeys), efdf = true)
+    ): EngineResult = try {
+        if (original.name.endsWith(".yml", true)) {
+            liftLocalization(original)
+        } else {
+            EngineResult(render(liftOriginal(original, forceVirtualKeys, virtualObjectKeys), efdf = true))
+        }
+    } catch (failure: EngineFailure) {
+        EngineResult(null, listOf(failure.diagnostic))
     }
 
     @JvmStatic
@@ -53,26 +59,6 @@ object ParaWeaveEngine {
         return BatchResult(files, index.diagnostics)
     }
 
-    @Deprecated("Use &modifier_file with compile or compileAll")
-    @JvmStatic
-    @JvmOverloads
-    fun patch(
-        original: SourceFile,
-        overlay: SourceFile,
-        references: List<SourceFile> = emptyList(),
-        forceVirtualKeys: Set<String> = emptySet(),
-    ): EngineResult {
-        val index = ReferenceIndex.build(references)
-        val warnings = linkedSetOf<Diagnostic>()
-        val inputs = linkedSetOf<Path>()
-        val compiled = result {
-            val base = liftOriginal(original, forceVirtualKeys)
-            return@result CompileSession(index, CompileOptions(forceVirtualKeys), listOf(overlay))
-                .renderOverlay(overlay, base, warnings, inputs)
-        }
-        return withReferenceDiagnostics(index, compiled.copy(diagnostics = warnings.toList() + compiled.diagnostics, modifierInputs = inputs))
-    }
-
     @JvmStatic
     @JvmOverloads
     fun validateSyntax(source: SourceFile, virtualObjectKeys: Set<String> = emptySet()): List<Diagnostic> = try {
@@ -86,12 +72,17 @@ object ParaWeaveEngine {
                 emptyList()
             }
             else -> parseData(source).let { data ->
-                data.placementWarnings + inspectVirtualObjects(data.body, virtualObjectKeys)
+                inspectVirtualObjects(data.body, virtualObjectKeys)
             }
         }
     } catch (failure: EngineFailure) {
         listOf(failure.diagnostic)
     }
+
+    /** Checks the first failing ': existing' target using the same inputs and evaluation order as compilation. */
+    @JvmStatic
+    fun validateExistingTargets(source: SourceFile, references: List<SourceFile>, options: CompileOptions): List<Diagnostic> =
+        CompileSession(ReferenceIndex.build(references), options, listOf(source)).validateExistingTargets(source)
 
     @JvmStatic
     @JvmOverloads
@@ -114,7 +105,8 @@ object ParaWeaveEngine {
     }
 
     @JvmStatic
-    fun validateReference(source: SourceFile): List<Diagnostic> = readReference(source).diagnostics
+    fun validateReference(source: SourceFile): List<Diagnostic> =
+        ReferenceIndex.build(listOf(source), inspectDeclarations = true).diagnostics
 
     @JvmStatic
     fun readReference(source: SourceFile): ReferenceResult {
@@ -147,11 +139,6 @@ object ParaWeaveEngine {
     private fun withReferenceDiagnostics(index: ReferenceIndex, result: EngineResult): EngineResult =
         if (result.successful) result else result.copy(diagnostics = (result.diagnostics + index.diagnostics).distinct())
 
-    private fun result(parse: () -> String): EngineResult = try {
-        EngineResult(parse())
-    } catch (failure: EngineFailure) {
-        EngineResult(null, listOf(failure.diagnostic))
-    }
 }
 
 private fun liftOriginal(source: SourceFile, forced: Set<String>, virtualObjects: Set<String> = emptySet()): PdxValue.Block {
@@ -165,36 +152,43 @@ private data class DataFile(
     val body: Expr.Block,
     val imports: List<ImportId>,
     val modifier: Entry.ModifierFile?,
-    val placementWarnings: List<Diagnostic>,
     val output: OutputTarget,
 )
 
 private fun parseData(source: SourceFile): DataFile {
     if (ParaWeaveEngine.isConfigurationFile(source.name)) Location(source, 0).fail("A configuration file has no PDX output")
     if (source.name.endsWith(".ref.efdf", true)) Location(source, 0).fail("A reference file has no PDX output")
-    val parser = Parser(source)
-    val root = parser.read()
+    val root = Parser(source).read()
     val imports = mutableListOf<ImportId>()
     val entries = mutableListOf<Entry>()
     var modifier: Entry.ModifierFile? = null
+    var inHeader = true
     for (entry in root.entries) {
         when (entry) {
-            is Entry.Import -> imports += entry.ids
+            is Entry.Import -> {
+                inHeader = false
+                imports += entry.ids
+            }
             is Entry.ModifierFile -> {
                 if (modifier != null) entry.at.fail("Duplicate '&modifier_file'")
-                if (entries.any { it !is Entry.Define }) entry.at.fail("'&modifier_file' belongs in the data file header")
+                if (!inHeader) entry.at.fail("'&modifier_file' belongs in the data file header")
                 if (entry.path.isBlank()) entry.at.fail("The modifier file path is empty")
                 modifier = entry
             }
             is Entry.Export -> entry.at.fail("A reference file has no PDX output")
             is Entry.Localization, is Entry.OutputName -> {
-                if (entries.any { it !is Entry.Define }) entry.at.fail("Output metadata belongs in the data file header")
+                if (!inHeader) {
+                    val directive = if (entry is Entry.Localization) "&loc" else "&output_name"
+                    entry.at.fail("'$directive' belongs in the data file header")
+                }
             }
-            else -> entries += entry
+            else -> {
+                inHeader = false
+                entries += entry
+            }
         }
     }
-    val placementWarnings = if (modifier == null) parser.inactivePlacementWarnings() else emptyList()
-    return DataFile(root.copy(entries = entries), imports, modifier, placementWarnings, outputTarget(source, root.entries))
+    return DataFile(root.copy(entries = entries), imports, modifier, outputTarget(source, root.entries))
 }
 
 private class CompileSession(
@@ -212,34 +206,33 @@ private class CompileSession(
 
     fun compile(source: SourceFile): EngineResult {
         val inputs = linkedSetOf<Path>()
-        val warnings = linkedSetOf<Diagnostic>()
         return try {
             val active = linkedSetOf<Path>()
             sourcePath(source.name)?.let { active.add(it) }
             val parsed = parseData(source)
-            val block = build(parsed, active, inputs, warnings)
-            EngineResult(parsed.output.render(block), warnings.toList(), inputs, parsed.output.name)
+            val block = build(parsed, active, inputs)
+            EngineResult(parsed.output.render(block), modifierInputs = inputs, outputName = parsed.output.name)
         } catch (failure: EngineFailure) {
-            EngineResult(null, warnings.toList() + failure.diagnostic, inputs)
+            EngineResult(null, listOf(failure.diagnostic), inputs)
         }
     }
 
-    fun renderOverlay(source: SourceFile, base: PdxValue.Block, warnings: MutableSet<Diagnostic>, inputs: MutableSet<Path>): String {
-        val parsed = parseData(source)
-        parsed.modifier?.at?.fail("The deprecated patch API requires an overlay without '&modifier_file'")
-        warnings += parsed.placementWarnings
-        return parsed.output.render(apply(parsed, base, resolveImports(parsed), warnings, inputs))
+    fun validateExistingTargets(source: SourceFile): List<Diagnostic> = try {
+        val active = linkedSetOf<Path>()
+        sourcePath(source.name)?.let { active.add(it) }
+        build(parseData(source), active, linkedSetOf())
+        emptyList()
+    } catch (failure: EngineFailure) {
+        if (failure.existingTarget && failure.diagnostic.source == source.name) listOf(failure.diagnostic) else emptyList()
     }
 
     private fun build(
         data: DataFile,
         active: MutableSet<Path>,
         inputs: MutableSet<Path>,
-        warnings: MutableSet<Diagnostic>,
     ): PdxValue.Block {
-        warnings += data.placementWarnings
         val imports = resolveImports(data)
-        val modifier = data.modifier ?: return apply(data, null, imports, warnings, inputs)
+        val modifier = data.modifier ?: return apply(data, null, imports, inputs)
         val path = resolveModifierPath(modifier, options.pathAliases)
         inputs.add(path)
         if (!active.add(path)) modifier.at.fail("Cyclic '&modifier_file' dependency: $path")
@@ -248,7 +241,7 @@ private class CompileSession(
             val block = try {
                 if (path.isEfdf()) {
                     val base = efdfBases.computeIfAbsent(path) { runCatching { parseData(readSource(it)) } }.getOrThrow()
-                    build(base, active, inputs, warnings)
+                    build(base, active, inputs)
                 } else {
                     nativeInput(path)
                 }
@@ -257,7 +250,7 @@ private class CompileSession(
             } catch (error: SecurityException) {
                 modifier.at.fail("Cannot access modifier file '$path': " + error.message)
             }
-            return apply(data, block, imports, warnings, inputs)
+            return apply(data, block, imports, inputs, path)
         } finally {
             active.remove(path)
         }
@@ -273,22 +266,26 @@ private class CompileSession(
         runCatching { SourceFile(path.toString(), snapshots[path] ?: options.readFile(path)) }
     }.getOrThrow()
 
-    private fun readObject(file: String, keys: List<KeyId>, at: Location, inputs: MutableSet<Path>): ObjectInput {
-        val path = resolveInputPath(file, at, "&get_object", options.pathAliases)
+    private fun readObject(
+        file: String?, directive: String, at: Location, inputs: MutableSet<Path>,
+        modifierPath: Path?, base: PdxValue.Block?,
+    ): ObjectInput {
+        val path = if (file != null) resolveInputPath(file, at, directive, options.pathAliases)
+            else modifierPath ?: at.fail("'$directive' requires a 'file' member outside a modifier file")
         inputs.add(path)
-        val member = try {
+        if (path == modifierPath && base != null) return ObjectInput.Native(path, base, modifierBase = true)
+        return try {
             if (path.isEfdf()) {
                 val root = efdfObjects.computeIfAbsent(path) { runCatching { Parser(readSource(it)).read() } }.getOrThrow()
-                selectEfdfObject(root, keys, at)
+                ObjectInput.Efdf(path, root)
             } else {
-                selectNativeObject(nativeInput(path), keys, at)
+                ObjectInput.Native(path, nativeInput(path))
             }
         } catch (error: IOException) {
             at.fail("Cannot read object source '$path': ${error.message}")
         } catch (error: SecurityException) {
             at.fail("Cannot access object source '$path': ${error.message}")
         }
-        return ObjectInput(path, member)
     }
 
     private fun resolveImports(data: DataFile): Map<String, Scope> = data.imports.associate { import ->
@@ -298,10 +295,11 @@ private class CompileSession(
 
     private fun apply(
         data: DataFile, base: PdxValue.Block?, imports: Map<String, Scope>,
-        warnings: MutableSet<Diagnostic>, inputs: MutableSet<Path>,
+        inputs: MutableSet<Path>, modifierPath: Path? = null,
     ): PdxValue.Block {
-        return Evaluator(imports, placeObjects = data.modifier != null, warn = { warnings.add(it) },
-            readObject = { file, keys, at -> readObject(file, keys, at, inputs) }).build(data.body, base)
+        return Evaluator(imports) { file, directive, at ->
+            readObject(file, directive, at, inputs, modifierPath, base)
+        }.build(data.body, base)
     }
 
 }
@@ -321,7 +319,7 @@ private class ReferenceIndex(
     }
 
     companion object {
-        fun build(sources: List<SourceFile>): ReferenceIndex {
+        fun build(sources: List<SourceFile>, inspectDeclarations: Boolean = false): ReferenceIndex {
             val modules = linkedMapOf<String, Scope>()
             val declarations = linkedMapOf<String, Location>()
             val ambiguous = mutableSetOf<String>()
@@ -346,6 +344,7 @@ private class ReferenceIndex(
                     }
                     val scope = Scope(null, definitions(root))
                     if (first == null) modules[export.id] = scope
+                    if (inspectDeclarations) diagnostics += inspectVirtualObjects(root, emptySet())
                 } catch (failure: EngineFailure) {
                     diagnostics += failure.diagnostic
                 }

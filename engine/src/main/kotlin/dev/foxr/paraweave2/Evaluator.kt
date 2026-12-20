@@ -14,6 +14,7 @@ internal sealed interface PdxValue {
         val originalKeys: Map<KeyId, KeyId> = emptyMap(),
         val finalDeleteNames: Set<String> = emptySet(),
         val finalKeep: KeepSelection? = null,
+        val removalOrigin: ExistingRemovalOrigin? = null,
     ) : PdxValue {
         fun omits(key: KeyId): Boolean = key.name in finalDeleteNames || key in finalDeletes ||
             finalKeep?.let { key !in it.keys && key.name !in it.names } == true
@@ -25,6 +26,13 @@ internal sealed interface PdxValue {
 }
 
 internal data class KeepSelection(val keys: Set<KeyId>, val names: Set<String>)
+
+internal enum class ExistingRemoval(val explanation: String) {
+    REPLACE("is unavailable after '&replace = true' cleared its parent or an ancestor"),
+    DELETE("is unavailable after '= &delete' removed the member or an ancestor"),
+}
+
+internal data class ExistingRemovalOrigin(val session: Any, val cause: ExistingRemoval)
 
 internal sealed interface PdxEntry {
     data class Field(
@@ -69,23 +77,34 @@ private data class Context(
     val parameters: Map<String, PdxValue> = emptyMap(),
 )
 
+private data class ObjectDestination(
+    val path: List<KeyId> = emptyList(),
+    val fallback: ((KeyId) -> PdxEntry.Field?)? = null,
+    val session: Any? = null,
+    val fallbackRemoval: ((KeyId) -> ExistingRemoval?)? = null,
+    val ancestorRemoval: ExistingRemoval? = null,
+)
+
+private val rootDestination = ObjectDestination()
+
 internal class Evaluator(
     private val references: Map<String, Scope>,
-    private val placeObjects: Boolean,
-    private val warn: (Diagnostic) -> Unit,
-    private val readObject: (String, List<KeyId>, Location) -> ObjectInput,
+    private val readObject: (String?, String, Location) -> ObjectInput,
 ) {
     private val activeMacros = mutableSetOf<Pair<Scope, String>>()
-    private val activeObjects = mutableSetOf<Pair<java.nio.file.Path, List<KeyId>>>()
+    private val activeObjects = mutableSetOf<Triple<java.nio.file.Path, List<KeyId>, Boolean>>()
     private var depth = 0
     private var visitedEntries = 0
     private var hasPlacements = false
+    private var modifierBase: PdxValue.Block? = null
+    private val existingSession = Any()
 
     fun build(block: Expr.Block, base: PdxValue.Block? = null): PdxValue.Block {
-        val record = Record(base)
+        modifierBase = base
+        val record = Record(base, destination = ObjectDestination(session = existingSession.takeIf { base != null }))
         apply(block, Context(null, references), record)
         val result = record.finish()
-        return if (hasPlacements) orderPlacedObjects(result, base) else result
+        return if (hasPlacements) orderPlacedObjects(result) else result
     }
 
     private fun apply(block: Expr.Block, context: Context, record: Record) {
@@ -113,11 +132,9 @@ internal class Evaluator(
                 is Entry.Unique -> entry.keys.forEach {
                     record.markUnique(record.canonicalKey(resolveKey(it, ctx)), it.name.at)
                 }
-                is Entry.Place -> if (placeObjects) {
-                    record.place(ObjectPlacement(entry.side, resolveKey(entry.anchor, ctx), entry.at))
+                is Entry.Place -> {
+                    record.place(ObjectPlacement(entry.kind, entry.anchor?.let { resolveKey(it, ctx) }, entry.at))
                     hasPlacements = true
-                } else {
-                    warn(entry.inactiveWarning())
                 }
                 is Entry.Import -> entry.at.fail("'&import' is allowed only at the data file root")
                 is Entry.Export -> entry.at.fail("'&export' is allowed only at the reference file root")
@@ -128,45 +145,70 @@ internal class Evaluator(
     }
 
     private fun getObject(entry: Entry.GetObject, context: Context, record: Record) = withinDepth(entry.at) {
-        val file = evaluate(entry.file, context) as? PdxValue.Atom
-        if (file == null || !file.quoted) entry.file.at.fail("'&get_object' requires a quoted file path")
+        val file = entry.file?.let { expression ->
+            val value = evaluate(expression, context) as? PdxValue.Atom
+            if (value == null || !value.quoted) expression.at.fail("'${entry.directive}' requires a quoted file path")
+            value.text
+        }
         val path = entry.path.map { resolveKey(it, context) }
-        val input = readObject(file.text, path, entry.at)
-        val binding = input.file to path
-        if (!activeObjects.add(binding)) entry.at.fail("Cyclic '&get_object' dependency: ${input.file}::${path.joinToString("::")}")
+        val input = readObject(file, entry.directive, entry.at)
+        val binding = Triple(input.file, path, entry.all)
+        if (!activeObjects.add(binding)) entry.at.fail("Cyclic '${entry.directive}' dependency: ${input.file}::${path.joinToString("::")}")
         try {
-            val member = input.member
-            val sourceQuoted = when (member) {
-                is ObjectMember.Native -> member.field.quoted
-                is ObjectMember.Efdf -> (member.field.key.name as Name.Literal).quoted
+            val filter = entry.filter?.let {
+                ObjectFilterKeys(it.require.mapTo(hashSetOf()) { key -> resolveKey(key, context) },
+                    it.exclude.mapTo(hashSetOf()) { key -> resolveKey(key, context) })
             }
-            val rename = entry.rename
-            val key = record.canonicalKey(rename?.let { resolveKey(it, context) } ?: path.last())
-            val quoted = rename?.let { resolveName(it.name, context).second } ?: sourceQuoted
-            validateName(key.name, quoted, entry.at)
-            record.requireUnambiguous(key, entry.at)
-            val existing = record.field(key)?.value as? PdxValue.Block
-            val selected = when (member) {
-                is ObjectMember.Native -> {
-                    val block = member.field.value as PdxValue.Block
-                    if (existing == null) block else Record(existing, record.deferAppends).apply {
-                        applyResolved(block, entry.at)
-                    }.finish()
-                }
-                is ObjectMember.Efdf -> evaluate(member.field.value, context, existing, record.deferAppends) as? PdxValue.Block
-                    ?: entry.at.fail("Selected member '${path.last()}' is not an object")
+            val parentPath = if (entry.all) path else path.dropLast(1)
+            val sameLevel = input.modifierBase && record.session != null && parentPath == record.path
+            for (member in input.selectObjects(path, entry.all, filter, entry.at)) {
+                visit(entry.at)
+                writeObject(member, entry, context, record, sameLevel)
             }
-            val value = entry.overlay?.let { evaluate(it, context, selected, record.deferAppends) } ?: selected
-            record.write(PdxEntry.Field(key, quoted, "=", value))
         } finally {
             activeObjects -= binding
         }
     }
 
+    private fun writeObject(member: ObjectMember, entry: Entry.GetObject, context: Context, record: Record, sameLevel: Boolean) {
+        val (sourceKey, sourceQuoted) = when (member) {
+            is ObjectMember.Native -> member.field.key to member.field.quoted
+            is ObjectMember.Efdf -> {
+                val (name, quoted) = resolveName(member.field.key.name, context)
+                KeyId(name, member.field.key.suffix?.let { resolveSuffix(it, context) }) to quoted
+            }
+        }
+        val rename = entry.rename
+        val key = record.canonicalKey(rename?.let { resolveKey(it, context) } ?: sourceKey)
+        val quoted = rename?.let { resolveName(it.name, context).second } ?: sourceQuoted
+        validateName(key.name, quoted, entry.at)
+        record.requireUnambiguous(key, entry.at)
+        val existing = record.field(key)?.value as? PdxValue.Block
+        val destination = record.childDestination(key)
+        val inPlace = sameLevel && key == sourceKey && record.liveField(key)?.value is PdxValue.Block
+        val selected = if (inPlace) {
+            if (entry.overlay == null) return
+            existing
+        } else when (member) {
+            is ObjectMember.Native -> {
+                val block = member.field.value as PdxValue.Block
+                if (existing == null) block else Record(existing, record.deferAppends).apply {
+                    applyResolved(block, entry.at)
+                }.finish()
+            }
+            is ObjectMember.Efdf -> evaluate(member.field.value, context, existing, record.deferAppends, destination) as? PdxValue.Block
+                ?: entry.at.fail("Selected member '$sourceKey' is not an object")
+        }
+        val value = entry.overlay?.let { evaluate(it, context, selected, record.deferAppends, destination) } ?: selected
+        record.write(PdxEntry.Field(key, quoted, "=", value))
+    }
+
     private fun write(field: Entry.Field, context: Context, record: Record) {
         val (name, quoted) = resolveName(field.key.name, context)
-        val key = record.canonicalKey(KeyId(name, field.key.suffix?.let { resolveSuffix(it, context) }))
+        val requested = KeyId(name, field.key.suffix?.let { resolveSuffix(it, context) })
+        val key = record.canonicalKey(requested)
         validateName(name, quoted, field.at)
+        if (field.existing) requireExisting(record, requested, field.at)
         record.requireUnambiguous(key, field.at)
         if (field.operator == "+=") {
             record.append(key, quoted, evaluate(field.value, context), field.at)
@@ -176,7 +218,10 @@ internal class Evaluator(
         val value = when {
             field.value is Expr.Delete -> null
             field.value is Expr.Bare -> PdxValue.Bare
-            field.operator == "=" -> evaluate(field.value, context, existing as? PdxValue.Block, record.deferAppends)
+            field.operator == "=" -> {
+                val path = if (field.value is Expr.Block || field.value is Expr.Macro) record.childDestination(key) else rootDestination
+                evaluate(field.value, context, existing as? PdxValue.Block, record.deferAppends, path)
+            }
             else -> evaluate(field.value, context).also {
                 if (it !is PdxValue.Atom) field.value.at.fail("A comparison requires a scalar PDX value")
             }
@@ -184,11 +229,33 @@ internal class Evaluator(
         record.write(PdxEntry.Field(key, quoted, field.operator, value))
     }
 
+    private fun requireExisting(record: Record, requested: KeyId, at: Location) {
+        val path = record.path + requested
+        fun fail(reason: String): Nothing {
+            val fullPath = path.joinToString("::", transform = KeyId::pathSegment)
+            throw EngineFailure(at.diagnostic("': existing' target $fullPath $reason"), existingTarget = true)
+        }
+        var block = modifierBase ?: fail("requires an '&modifier_file' header")
+        for ((index, requested) in path.withIndex()) {
+            val key = if (index == path.lastIndex) requested else block.originalKeys[requested] ?: requested
+            val segment = key.pathSegment()
+            if (key in block.ambiguousKeys) fail("is ambiguous at $segment; use a disambiguated key from lift")
+            val member = block.visibleField(key) ?: fail("was not found in the modifier base at $segment")
+            if (index < path.lastIndex) {
+                block = member.value as? PdxValue.Block ?: fail("is not an object in the modifier base at $segment")
+            }
+        }
+        if (record.liveField(requested)?.value == null) {
+            fail(record.removalCause(requested)?.explanation ?: "is no longer present at this location")
+        }
+    }
+
     private fun evaluate(
         expression: Expr,
         context: Context,
         base: PdxValue.Block? = null,
         deferAppends: Boolean = false,
+        destination: ObjectDestination = rootDestination,
     ): PdxValue =
         withinDepth(expression.at) {
             when (expression) {
@@ -206,7 +273,7 @@ internal class Evaluator(
                     }
                 }
                 is Expr.Block -> {
-                    val record = Record(base, deferAppends)
+                    val record = Record(base, deferAppends, destination)
                     apply(expression, context, record)
                     record.finish()
                 }
@@ -217,7 +284,7 @@ internal class Evaluator(
                     }
                     PdxValue.Array(expression.kind, items)
                 }
-                is Expr.Macro -> invoke(expression, context) { body, ctx -> evaluate(body, ctx, base, deferAppends) }
+                is Expr.Macro -> invoke(expression, context) { body, ctx -> evaluate(body, ctx, base, deferAppends, destination) }
                 is Expr.Delete -> expression.at.fail("The delete marker requires a keyed member")
                 is Expr.Bare -> expression.at.fail("The bare marker requires a keyed member")
             }
@@ -227,7 +294,9 @@ internal class Evaluator(
         withinDepth(expression.at) {
             when (expression) {
                 is Expr.Block -> {
-                    val fragment = Record(null, deferAppends = true)
+                    val fragment = Record(null, deferAppends = true, ObjectDestination(
+                        record.path, record::liveField, record.session, record::removalCause,
+                    ))
                     apply(expression, context, fragment)
                     record.applyResolved(fragment.finish(), expression.at)
                 }
@@ -291,13 +360,19 @@ internal class Evaluator(
         val definition = scope?.definitions?.get(macro.name) ?: macro.at.fail("Unknown definition '" + macro.name + "'")
         val binding = scope to macro.name
         if (binding in activeMacros) macro.at.fail("Recursive definition '" + macro.name + "'")
-        val unknown = macro.arguments.keys - definition.parameters.keys
-        if (unknown.isNotEmpty()) macro.at.fail("Unknown argument '${unknown.first()}' for '${macro.name}'")
+        val positional = definition.parameters.keys.iterator()
+        val supplied = linkedMapOf<String, Expr>()
+        for (argument in macro.arguments) {
+            val name = argument.name ?: if (positional.hasNext()) positional.next()
+                else argument.at.fail("Too many positional arguments for '${macro.name}'")
+            if (name !in definition.parameters) argument.at.fail("Unknown argument '$name' for '${macro.name}'")
+            if (supplied.put(name, argument.value) != null) argument.at.fail("Duplicate argument '$name'")
+        }
         val missing = definition.parameters.entries.firstOrNull { (name, parameter) ->
-            parameter.defaultValue == null && name !in macro.arguments
+            parameter.defaultValue == null && name !in supplied
         }
         if (missing != null) macro.at.fail("Missing required argument '${missing.key}' for '${macro.name}'")
-        val arguments = macro.arguments.mapValuesTo(linkedMapOf()) { (_, value) -> evaluate(value, caller) }
+        val arguments = supplied.mapValuesTo(linkedMapOf()) { (_, value) -> evaluate(value, caller) }
         for ((name, parameter) in definition.parameters) {
             if (name !in arguments) {
                 arguments[name] = evaluate(requireNotNull(parameter.defaultValue), Context(scope, emptyMap()))
@@ -363,7 +438,27 @@ internal class Evaluator(
     }
 }
 
-private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
+private fun PdxValue.Block.visibleField(key: KeyId): PdxEntry.Field? = entries.firstNotNullOfOrNull { entry ->
+    (entry as? PdxEntry.Field)?.takeIf { it.key == key && it.value != null && !omits(key) }
+}
+
+private fun PdxValue.Block.removalCause(key: KeyId, session: Any?): ExistingRemoval? {
+    val member = entries.firstNotNullOfOrNull { (it as? PdxEntry.Field)?.takeIf { field -> field.key == key } }
+    if (member != null) return ExistingRemoval.DELETE.takeIf { member.value == null }
+    return removalOrigin?.takeIf { it.session === session }?.cause
+}
+
+private fun KeyId.pathSegment() = buildString {
+    if (isNativeWord(name) && name.none { it in ":%'@&\$[],()" }) append(name) else appendQuoted(name, '"')
+    suffix?.let {
+        append('%')
+        if (bareSuffix.matches(it)) append(it) else appendQuoted(it, '"')
+    }
+}
+
+private class Record(
+    base: PdxValue.Block?, val deferAppends: Boolean = false, private val destination: ObjectDestination = rootDestination,
+) {
     private class MutableKeepSelection(base: KeepSelection? = null) {
         val keys = base?.keys.orEmpty().toMutableSet()
         val names = base?.names.orEmpty().toMutableSet()
@@ -379,6 +474,10 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     private var placement = base?.placement
     private var originalKeys = base?.originalKeys.orEmpty()
     private var appendedItems: MutableMap<KeyId, MutableList<PdxValue>>? = null
+    // Removal provenance is valid only in the modifier currently being evaluated.
+    private var removalOrigin = destination.ancestorRemoval?.let { cause ->
+        destination.session?.let { ExistingRemovalOrigin(it, cause) }
+    } ?: base?.removalOrigin
 
     init {
         entries.forEachIndexed { index, entry ->
@@ -389,6 +488,32 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     fun field(key: KeyId): PdxEntry.Field? = positions[key]?.let { entries[it] as PdxEntry.Field }
 
     fun canonicalKey(key: KeyId): KeyId = originalKeys[key] ?: key
+
+    val path get() = destination.path
+    val session get() = destination.session
+
+    fun liveField(key: KeyId): PdxEntry.Field? = field(canonicalKey(key)) ?: destination.fallback?.invoke(key)
+
+    fun removalCause(key: KeyId): ExistingRemoval? {
+        val local = field(canonicalKey(key))
+        if (local != null) return ExistingRemoval.DELETE.takeIf { local.value == null }
+        if (destination.fallback?.invoke(key)?.value != null) return null
+        return destination.fallbackRemoval?.invoke(key) ?: removalOrigin?.takeIf { it.session === session }?.cause
+    }
+
+    fun childDestination(key: KeyId): ObjectDestination {
+        val local = field(key)
+        val inherited = if (local == null || local.value is PdxValue.Block) {
+            destination.fallback?.invoke(key)?.value as? PdxValue.Block
+        } else null
+        return ObjectDestination(
+            path + key,
+            inherited?.let { block -> { block.visibleField(block.originalKeys[it] ?: it) } },
+            session,
+            inherited?.let { block -> { block.removalCause(block.originalKeys[it] ?: it, session) } },
+            if (local?.value == null) removalCause(key) else null,
+        )
+    }
 
     fun requireUnambiguous(key: KeyId, at: Location) {
         if (key in ambiguousKeys) at.fail("Ambiguous original member '$key'; use a disambiguated key from lift")
@@ -410,7 +535,7 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     }
 
     fun place(position: ObjectPlacement) {
-        if (placement != null) position.at.fail("An inserted object can have only one '&before' or '&after' directive")
+        if (placement != null) position.at.fail(singlePlacement)
         placement = position
     }
 
@@ -487,6 +612,8 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
     }
 
     fun clear() {
+        // Detached template resets apply within the fragment.
+        if (!deferAppends) removalOrigin = session?.let { ExistingRemovalOrigin(it, ExistingRemoval.REPLACE) }
         entries.clear()
         positions.clear()
         finalDeletes.clear()
@@ -512,5 +639,6 @@ private class Record(base: PdxValue.Block?, val deferAppends: Boolean = false) {
         snapshotEntries(), finalDeletes.toSet(), ambiguousKeys, finalUniques = finalUniques.toMap(), placement = placement,
         originalKeys = originalKeys, finalDeleteNames = finalDeleteNames.toSet(),
         finalKeep = keepSelection?.let { KeepSelection(it.keys.toSet(), it.names.toSet()) },
+        removalOrigin = removalOrigin,
     )
 }

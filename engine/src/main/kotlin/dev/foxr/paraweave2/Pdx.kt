@@ -159,7 +159,7 @@ private class PdxWriter(private val efdf: Boolean) {
                 }
                 output.append(' ').append(entry.operator).append(' ')
             } else if (efdf) {
-                output.append("&bare: ")
+                output.append("&bare = ")
             }
             value(value, level)
             output.append('\n')

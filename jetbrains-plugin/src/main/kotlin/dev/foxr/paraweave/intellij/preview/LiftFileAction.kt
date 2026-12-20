@@ -47,7 +47,7 @@ class LiftFileAction : DumbAwareAction() {
     }
 }
 
-internal val liftableExtensions = listOf("txt", "gfx", "gui")
+internal val liftableExtensions = listOf("txt", "gfx", "gui", "yml")
 
 internal fun liftablePath(file: VirtualFile): Path? =
     localPath(file)?.takeIf { !isPreviewPath(it) && it.extension.lowercase() in liftableExtensions }
@@ -80,12 +80,16 @@ internal fun performLift(project: Project, file: VirtualFile) {
 }
 
 internal fun liftFile(source: Path, editorText: String? = null, beforeWrite: () -> Unit = {}): Path {
-    val output = source.resolveSibling(source.name + ".efdf")
-    if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(output.toString())
+    val defaultOutput = source.resolveSibling(source.name + ".efdf")
+    if (!source.extension.equals("yml", true) && Files.exists(defaultOutput, LinkOption.NOFOLLOW_LINKS)) {
+        throw FileAlreadyExistsException(defaultOutput.toString())
+    }
 
     val text = editorText ?: Files.readString(source)
     val result = liftSource(SourceFile(source.toString(), text))
     val contents = result.text ?: throw IOException(result.diagnostics.joinToString("\n") { it.shown() })
+    val output = result.outputName?.let(source::resolveSibling) ?: defaultOutput
+    if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(output.toString())
     beforeWrite()
     val stream = Files.newOutputStream(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
     try {

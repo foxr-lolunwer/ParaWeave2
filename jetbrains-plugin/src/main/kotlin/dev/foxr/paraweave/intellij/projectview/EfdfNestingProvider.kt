@@ -13,6 +13,7 @@ import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import dev.foxr.paraweave.intellij.preview.canCompilePath
 import dev.foxr.paraweave.intellij.preview.isReferenceOrConfigurationName
+import dev.foxr.paraweave.project.readEditorFileHeader
 import dev.foxr.paraweave2.ParaWeaveEngine
 import dev.foxr.paraweave2.SourceFile
 import java.io.IOException
@@ -32,7 +33,7 @@ class EfdfNestingProvider : TreeStructureProvider, DumbAware {
         val outputs = mutableMapOf<PsiFileNode, PsiFileNode>()
         for ((file, node) in files) {
             if (!canCompilePath(file.name)) continue
-            val name = outputName(file) ?: continue
+            val name = expectedOutputName(file) ?: continue
             val outputFile = file.parent?.findChild(name) ?: continue
             if (outputFile == file) continue
             val outputNode = files[outputFile] ?: continue
@@ -52,30 +53,39 @@ class EfdfNestingProvider : TreeStructureProvider, DumbAware {
             if (node is PsiFileNode) nest(node) else node
         }
     }
+}
 
-    private fun outputName(file: VirtualFile): String? = try {
-        val document = FileDocumentManager.getInstance().getCachedDocument(file)
-        val stamp = document?.modificationStamp ?: file.modificationStamp
-        val fromEditor = document != null
-        val cached = file.getUserData(outputNames)
-        if (cached != null && cached.stamp == stamp && cached.fromEditor == fromEditor && cached.fileName == file.name) {
+internal fun expectedOutputName(file: VirtualFile): String? = try {
+    val document = FileDocumentManager.getInstance().getCachedDocument(file)
+    val stamp = document?.modificationStamp ?: file.modificationStamp
+    val fromEditor = document != null
+    val cached = file.getUserData(outputNames)
+    if (cached != null && cached.stamp == stamp && cached.fromEditor == fromEditor && cached.fileName == file.name) {
+        cached.output
+    } else {
+        val text = document?.immutableCharSequence ?: VfsUtilCore.loadText(file)
+        val header = text.subSequence(0, readEditorFileHeader(text).endOffset).toString()
+        val output = if (cached?.fileName == file.name && cached.header == header) {
             cached.output
         } else {
-            val text = document?.immutableCharSequence?.toString() ?: VfsUtilCore.loadText(file)
-            val output = ParaWeaveEngine.readOutputFile(SourceFile(file.path, text)).name
-            file.putUserData(outputNames, CachedOutput(file.name, stamp, fromEditor, output))
-            output
+            ParaWeaveEngine.readOutputFile(SourceFile(file.path, header)).name
         }
-    } catch (_: IOException) {
-        null
+        file.putUserData(outputNames, CachedOutput(file.name, stamp, fromEditor, header, output))
+        output
     }
-
-    private data class CachedOutput(val fileName: String, val stamp: Long, val fromEditor: Boolean, val output: String?)
-
-    private companion object {
-        val outputNames = Key.create<CachedOutput>("paraweave.output.name")
-    }
+} catch (_: IOException) {
+    null
 }
+
+private data class CachedOutput(
+    val fileName: String,
+    val stamp: Long,
+    val fromEditor: Boolean,
+    val header: String,
+    val output: String?,
+)
+
+private val outputNames = Key.create<CachedOutput>("paraweave.output.name")
 
 private class EfdfSourceNode(source: PsiFileNode, private val output: PsiFileNode) :
     PsiFileNode(source.project, requireNotNull(source.value), source.settings), FileNodeWithNestedFileNodes {

@@ -6,7 +6,7 @@ plugins {
 
 allprojects {
     group = "dev.foxr.paraweave2"
-    version = "2.13.0"
+    version = "2.21.3"
 }
 
 tasks.named("build") {

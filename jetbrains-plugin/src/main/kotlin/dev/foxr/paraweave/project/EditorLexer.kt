@@ -125,3 +125,33 @@ object EditorLexer {
         }
     }
 }
+
+internal val fileHeaderDirectives = setOf("loc", "output_name", "modifier_file")
+
+internal data class EditorFileHeader(val endOffset: Int, val canAddMetadata: Boolean, val hasModifier: Boolean)
+
+internal fun readEditorFileHeader(text: CharSequence, end: Int = text.length): EditorFileHeader {
+    val tokens = EditorLexer.tokens(text, endOffset = end)
+        .filter { it.kind != LexKind.SPACE && it.kind != LexKind.COMMENT }.iterator()
+    fun next() = if (tokens.hasNext()) tokens.next() else null
+
+    var offset = 0
+    var hasModifier = false
+    var token = next()
+    if (token?.text == "{") {
+        offset = token.end
+        token = next()
+    }
+    while (token != null && token.kind == LexKind.DIRECTIVE && token.text.drop(1) in fileHeaderDirectives) {
+        val assignment = next()
+        if (assignment?.text != "=") return EditorFileHeader(assignment?.end ?: token.end, false, hasModifier)
+        val value = next()
+        if (value?.kind != LexKind.STRING) {
+            return EditorFileHeader(value?.end ?: assignment.end, false, hasModifier)
+        }
+        offset = value.end
+        hasModifier = hasModifier || token.text == "&modifier_file"
+        token = next()
+    }
+    return EditorFileHeader(offset, token == null, hasModifier)
+}

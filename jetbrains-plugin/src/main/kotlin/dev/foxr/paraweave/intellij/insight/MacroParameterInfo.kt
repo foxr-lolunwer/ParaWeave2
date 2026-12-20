@@ -41,10 +41,18 @@ internal class EfdfMacroParameterInfo : ParameterInfoHandler<PsiElement, MacroSy
         val file = context.file as? EfdfFile ?: return
         val call = symbols(file).calls.firstOrNull { it.open == context.parameterListStart } ?: return
         val signature = context.objectsToView.firstOrNull() as? MacroSymbol ?: return
-        val current = call.argumentAt(context.offset)
-        val used = call.arguments.filter { it != current }.mapNotNull { it.name }.toSet()
-        context.setCurrentParameter(if (current?.name != null) signature.parameters.indexOfFirst { it.name == current.name }
-            else signature.parameters.indexOfFirst { it.name !in used })
+        val current = call.argumentAt(context.offset) ?: return
+        val currentIndex = call.arguments.indexOf(current)
+        val parameterIndex = when {
+            current.name != null -> signature.parameters.indexOfFirst { it.name == current.name }
+            call.arguments.take(currentIndex).none { it.name != null } ->
+                currentIndex.takeIf { it in signature.parameters.indices } ?: -1
+            else -> {
+                val used = call.boundParameterNames(signature, current)
+                signature.parameters.indexOfFirst { it.name !in used }
+            }
+        }
+        context.setCurrentParameter(parameterIndex)
     }
 
     override fun updateUI(signature: MacroSymbol, context: ParameterInfoUIContext) {
@@ -63,11 +71,13 @@ class EfdfArgumentCompletion : CompletionContributor() {
         val offset = parameters.offset
         val call = symbols(file).callAt(offset) ?: return
         val argument = call.argumentAt(offset) ?: return
+        val argumentIndex = call.arguments.indexOf(argument)
+        if (call.arguments.drop(argumentIndex + 1).any { it.name == null && it.token != null }) return
         val document = parameters.editor.document.charsSequence
         val prefix = document.subSequence(argument.span.first, offset).toString().trimStart()
         if (!prefix.all { it.isLetterOrDigit() || it == '_' }) return
         val definition = file.project.service<EfdfMacroIndex>().resolve(file, call) ?: return
-        val used = call.arguments.filter { it != argument }.mapNotNull { it.name }.toSet()
+        val used = call.boundParameterNames(definition.symbol, argument)
         val matches = result.withPrefixMatcher(prefix)
         for (parameter in definition.symbol.parameters) {
             if (parameter.name in used) continue
@@ -82,5 +92,13 @@ class EfdfArgumentCompletion : CompletionContributor() {
                     }
                 })
         }
+    }
+}
+
+private fun MacroCall.boundParameterNames(signature: MacroSymbol, current: ArgumentSymbol): Set<String> {
+    val supplied = arguments.filter { it != current }
+    val positionalCount = arguments.take(arguments.indexOf(current)).takeWhile { it.name == null }.count { it.token != null }
+    return supplied.mapNotNullTo(hashSetOf()) { it.name }.apply {
+        signature.parameters.take(positionalCount).mapTo(this) { it.name }
     }
 }

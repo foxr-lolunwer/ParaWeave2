@@ -1,0 +1,2 @@
+&define = { build(id, cost, role = escort) = { name = ${id} price = ${cost} role = ${role} } }
+ship = @build(/*<# id: #>*/scout, /*<# cost: #>*/12, role = patrol)

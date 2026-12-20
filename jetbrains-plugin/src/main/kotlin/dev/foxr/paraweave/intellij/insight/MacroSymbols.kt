@@ -19,7 +19,7 @@ internal data class MacroSymbol(
 internal data class ArgumentSymbol(val name: String?, val token: Lexeme?, val span: IntRange)
 
 internal data class MacroCall(
-    val namespace: String?, val name: String, val token: Lexeme, val nameRange: IntRange,
+    val namespace: String?, val name: String, val token: Lexeme, val nameRange: IntRange, val start: Int,
     val open: Int?, val end: Int, val arguments: List<ArgumentSymbol>,
 ) {
     fun argumentAt(offset: Int): ArgumentSymbol? = arguments.firstOrNull { offset in it.span }
@@ -40,8 +40,13 @@ internal data class MacroSymbols(
     val declarations = definitions.flatMap { listOf(it.offset) + it.parameters.map(FormalSymbol::offset) }.toSet()
     fun callAt(offset: Int) = calls.filter { it.open != null && offset > it.open && offset <= it.end }.maxByOrNull { it.open!! }
 
-    fun local(name: String, offset: Int): MacroSymbol? {
-        val matches = definitions.filter { it.name == name && offset in it.scope }
+    fun local(name: String, offset: Int): MacroSymbol? =
+        closest(definitions.filter { it.name == name && offset in it.scope })
+
+    fun visibleDefinitions(offset: Int): List<MacroSymbol> = definitions.filter { offset in it.scope }
+        .groupBy { it.name }.values.mapNotNull(::closest)
+
+    private fun closest(matches: List<MacroSymbol>): MacroSymbol? {
         val closest = matches.maxByOrNull { it.scope.first } ?: return null
         return matches.singleOrNull { it.scope == closest.scope }
     }
@@ -55,19 +60,31 @@ internal data class MacroSymbols(
 
 internal fun analyzeMacros(text: CharSequence, checkCanceled: () -> Unit = {}): MacroSymbols = MacroScanner(text, checkCanceled).scan()
 
-private class MacroScanner(private val text: CharSequence, private val checkCanceled: () -> Unit) {
-    private val tokens = EditorLexer.tokens(text, checkCanceled = checkCanceled)
-        .filter { it.kind != LexKind.SPACE && it.kind != LexKind.COMMENT }.toList()
+internal data class DirectiveFieldContext(val directive: String, val existing: Set<String>)
+
+internal fun directiveFieldContext(
+    text: CharSequence, start: Int, offset: Int, checkCanceled: () -> Unit,
+): DirectiveFieldContext? = MacroScanner(text, checkCanceled, offset).fieldContext(start, offset)
+
+private class MacroScanner(private val text: CharSequence, private val checkCanceled: () -> Unit, fieldOffset: Int? = null) {
+    private var insideLiteral = false
+    private val tokens = EditorLexer.tokens(text, checkCanceled = checkCanceled).filter { token ->
+        if (fieldOffset != null && fieldOffset > token.start && fieldOffset <= token.end && token.kind in literalKinds) {
+            insideLiteral = true
+        }
+        token.kind != LexKind.SPACE && token.kind != LexKind.COMMENT
+    }.toList()
     private val groupEnd = IntArray(tokens.size) { tokens.size }
     private val enclosing = IntArray(tokens.size) { -1 }
     private fun token(index: Int) = tokens.getOrNull(index)
     private fun spelling(index: Int) = token(index)?.text
     private fun endAt(index: Int) = token(index)?.start ?: text.length
 
-    fun scan(): MacroSymbols {
+    init {
         val groups = ArrayDeque<Int>()
         val braces = ArrayDeque<Int>()
         for ((index, token) in tokens.withIndex()) {
+            checkCanceled()
             enclosing[index] = braces.lastOrNull() ?: -1
             if (token.kind == LexKind.OPEN) {
                 groups.addLast(index)
@@ -82,6 +99,50 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
                 }
             }
         }
+    }
+
+    fun fieldContext(start: Int, offset: Int): DirectiveFieldContext? {
+        if (insideLiteral) return null
+        val open = tokens.indices.reversed().firstOrNull {
+            tokens[it].start < start && tokens[it].kind == LexKind.OPEN && endAt(groupEnd[it]) >= offset
+        } ?: return null
+        if (spelling(open) != "{" || spelling(open - 1) != "=") return null
+        val directive = spelling(open - 2)?.takeIf { it in fixedFieldDirectives }
+            ?: "&get_object_all.filter".takeIf {
+                val parent = enclosing[open]
+                spelling(open - 2) == "filter" && spelling(parent - 1) == "=" && spelling(parent - 2) == "&get_object_all"
+            } ?: return null
+        val limit = groupEnd[open]
+        val existing = mutableSetOf<String>()
+        var index = open + 1
+        while (index < limit) {
+            checkCanceled()
+            val member = tokens[index]
+            if (member.kind != LexKind.WORD || spelling(index + 1) != "=") {
+                index = nextTerm(index)
+                continue
+            }
+            if (start != member.start) existing += member.text
+            val assignment = tokens[index + 1]
+            val value = index + 2
+            if (value >= limit || spelling(value + 1) == "=") {
+                if (start >= assignment.end && (value >= limit || start < tokens[value].start)) return null
+                index = value
+                continue
+            }
+            var end = minOf(valueEnd(value), limit)
+            if (member.text == "path" && directive in setOf("&get_object", "&get_object_all")) {
+                while (end < limit && spelling(end) == "::") {
+                    end = if (end + 1 < limit && spelling(end + 2) != "=") minOf(valueEnd(end + 1), limit) else end + 1
+                }
+            }
+            if (start >= assignment.end && start < tokens[end - 1].end) return null
+            index = end
+        }
+        return DirectiveFieldContext(directive, existing)
+    }
+
+    fun scan(): MacroSymbols {
         val fileRoot = if (spelling(0) == "{") 0 else -1
         val root = scope(fileRoot)
         val definitions = mutableListOf<MacroSymbol>()
@@ -95,7 +156,7 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
         for ((index, token) in tokens.withIndex()) {
             checkCanceled()
             when (token.kind) {
-                LexKind.DIRECTIVE -> when (token.text) {
+                LexKind.DIRECTIVE -> if (spelling(index + 1) == "=") when (token.text) {
                     "&define" -> if (spelling(index + 2) == "{") definitions += definitions(index + 2, scope(enclosing[index]))
                     "&repeat" -> if (spelling(index + 2) == "{") {
                         repeatTemplate(index + 2)?.let(repeatTemplates::add)
@@ -137,7 +198,7 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
         val limit = groupEnd[open]
         var index = open + 1
         while (index + 2 < limit) {
-            if (spelling(index + 1) !in setOf("=", ":")) return null
+            if (spelling(index + 1) != "=") return null
             val value = index + 2
             val end = minOf(valueEnd(value), limit)
             if (spelling(index) == "template") return tokens[value].start until tokens[end - 1].end
@@ -152,12 +213,13 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
         while (index < limit) {
             val name = tokens[index]
             val signature = index + 1
-            if (name.kind == LexKind.WORD && id.matches(name.text) && spelling(signature) == "(") {
-                val close = groupEnd[signature]
+            if (name.kind == LexKind.WORD && id.matches(name.text)) {
+                val signed = spelling(signature) == "("
+                val close = if (signed) groupEnd[signature] else index
                 val body = close + 2
-                if (close < limit && spelling(close) == ")" && spelling(close + 1) == "=" && body < limit) {
+                if ((!signed || spelling(close) == ")") && spelling(close + 1) == "=" && body < limit) {
                     val end = minOf(valueEnd(body), limit)
-                    val parameters = segments(signature).mapNotNull { (from, to) ->
+                    val parameters = if (!signed) emptyList() else segments(signature).mapNotNull { (from, to) ->
                         val parameter = token(from)?.takeIf { from < to && it.kind == LexKind.WORD && id.matches(it.text) }
                             ?: return@mapNotNull null
                         val default = if (spelling(from + 1) == "=" && from + 2 < to) {
@@ -215,12 +277,12 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
         val next = index + if (qualified) 3 else 1
         val open = token(next)?.takeIf { it.text == "(" && it.start == nameToken.end }
         val arguments = if (open == null) emptyList() else segments(next).map { (from, to) ->
-            val firstToken = token(from)?.takeIf { from < to && it.kind == LexKind.WORD }
-            val label = firstToken?.text?.takeIf { spelling(from + 1) == "=" }
+            val firstToken = token(from)?.takeIf { from < to }
+            val label = firstToken?.takeIf { it.kind == LexKind.WORD && spelling(from + 1) == "=" }?.text
             ArgumentSymbol(label, firstToken, tokens[from - 1].end..endAt(to))
         }
         return MacroCall(
-            first.text.drop(1).takeIf { qualified }, name, nameToken, start until nameToken.end,
+            first.text.drop(1).takeIf { qualified }, name, nameToken, start until nameToken.end, first.start,
             open?.start, if (open == null) nameToken.end else endAt(groupEnd[next]), arguments,
         )
     }
@@ -233,6 +295,8 @@ private class MacroScanner(private val text: CharSequence, private val checkCanc
     }
 
     private companion object {
+        val fixedFieldDirectives = setOf("&repeat", "&get_object", "&get_object_all")
+        val literalKinds = setOf(LexKind.COMMENT, LexKind.STRING, LexKind.FORMAT, LexKind.BAD, LexKind.PARAMETER)
         val id = Regex("[A-Za-z_][A-Za-z_0-9]*")
         val escape = Regex("\\\\(?:u[0-9A-Fa-f]{4}|.)")
         val directParameter = Regex("^\\$\\{([A-Za-z_][A-Za-z_0-9]*)")

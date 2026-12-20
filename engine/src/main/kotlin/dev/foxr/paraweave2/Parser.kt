@@ -1,5 +1,10 @@
 package dev.foxr.paraweave2
 
+internal fun readQuotedLocalizationValue(source: SourceFile, offset: Int): Pair<String, Int> {
+    val token = Lexer(source, native = false, startOffset = offset).localizationValue()
+    return token.text to token.end
+}
+
 internal class Parser(
     private val source: SourceFile,
     private val native: Boolean = false,
@@ -7,14 +12,12 @@ internal class Parser(
     startOffset: Int? = null,
 ) {
     private val lexer = Lexer(source, native, literalOnly = literalOnly, startOffset = startOffset)
-    private var current = lexer.next()
+    private var lookahead: Token? = null
+    private val current: Token get() = lookahead ?: lexer.next().also { lookahead = it }
     private var previousEnd = 0
     private var depth = 0
     private var definitionDepth = 0
-    private val placements = mutableListOf<Entry.Place>()
-
-    fun inactivePlacementWarnings(): List<Diagnostic> = placements.map(Entry.Place::inactiveWarning)
-
+    private var hasModifier = false
     fun read(): Expr.Block {
         val block = if (current.kind == Kind.OPEN) block() else entries(Kind.END, Location(source, 0))
         expect(Kind.END, "end of file")
@@ -24,10 +27,11 @@ internal class Parser(
     fun readModifierHeader(): Entry.ModifierFile? = readHeader(stopAtModifier = true).filterIsInstance<Entry.ModifierFile>().firstOrNull()
 
     fun readHeader(stopAtModifier: Boolean = false): List<Entry> {
-        if (current.kind == Kind.OPEN) take()
+        if (lexer.peekSignificant() == '{') take()
         depth = 1
         val header = mutableListOf<Entry>()
-        while (current.kind == Kind.DIRECTIVE && current.text in headerDirectives) {
+        // Recognize the next directive without tokenizing incomplete body text.
+        while (lexer.startsHeaderDirective()) {
             val entry = instruction()
             header += entry
             if (stopAtModifier && entry is Entry.ModifierFile) break
@@ -43,9 +47,22 @@ internal class Parser(
     private fun entries(end: Kind, start: Location): Expr.Block {
         if (++depth > 160) start.fail("Block nesting limit exceeded")
         val entries = mutableListOf<Entry>()
+        var hasPlacement = false
+        var definedNames: MutableSet<String>? = null
         while (current.kind != end) {
             if (current.kind == Kind.END) here().fail("Unclosed block")
-            entries += if (current.kind == Kind.DIRECTIVE) instruction() else member()
+            val entry = if (current.kind == Kind.DIRECTIVE) instruction() else member()
+            if (entry is Entry.Place) {
+                if (hasPlacement) entry.at.fail(singlePlacement)
+                hasPlacement = true
+            }
+            if (entry is Entry.Define) {
+                val names = definedNames ?: hashSetOf<String>().also { definedNames = it }
+                for ((name, definition) in entry.definitions) {
+                    if (!names.add(name)) definition.at.fail("Duplicate definition '$name' in the same scope")
+                }
+            }
+            entries += entry
             if (!native) requireWhitespace(end)
         }
         depth--
@@ -62,6 +79,13 @@ internal class Parser(
     private fun member(): Entry {
         if (native && current.kind !in literalKinds) return Entry.Item(value())
         val key = key()
+        val existing = if (current.kind == Kind.COLON) {
+            val colon = take()
+            if (current.kind != Kind.WORD || current.text != "existing") at(colon).fail(colonAssignment)
+            take()
+            if (literalOnly || !hasModifier) at(colon).fail("': existing' requires an '&modifier_file' header")
+            true
+        } else false
         if (current.kind != Kind.OPERATOR) {
             if (native) return Entry.Item(Expr.Atom(key.name))
             key.name.at.fail("Expected a member operator after the key")
@@ -76,7 +100,7 @@ internal class Parser(
         } else {
             value()
         }
-        return Entry.Field(key, op, value)
+        return Entry.Field(key, op, value, existing)
     }
 
     private fun key(): Key {
@@ -146,15 +170,23 @@ internal class Parser(
         val first = readIdentifier("macro name")
         val reference = if (accept(Kind.QUALIFY)) first else null
         val macro = if (reference == null) first else readIdentifier("macro name")
-        val arguments = linkedMapOf<String, Expr>()
+        val arguments = mutableListOf<MacroArgument>()
         if (current.kind == Kind.PAREN && current.start == previousEnd) {
             take()
             if (++depth > 160) start.fail("Macro argument nesting limit exceeded")
+            val named = hashSetOf<String>()
             while (current.kind != Kind.END_PAREN) {
                 val at = here()
-                val parameter = readIdentifier("argument name")
-                assignment(allowColon = false)
-                if (arguments.put(parameter, value()) != null) at.fail("Duplicate argument '$parameter'")
+                val name = if (current.kind == Kind.WORD && lexer.peekSignificant() == '=') {
+                    readIdentifier("argument name").also {
+                        assignment()
+                        if (!named.add(it)) at.fail("Duplicate argument '$it'")
+                    }
+                } else {
+                    if (named.isNotEmpty()) at.fail("Positional arguments must precede named arguments")
+                    null
+                }
+                arguments += MacroArgument(name, value(), at)
                 if (current.kind != Kind.END_PAREN) expect(Kind.COMMA, "',' or ')'")
             }
             take()
@@ -166,7 +198,7 @@ internal class Parser(
     private fun instruction(): Entry {
         val token = take()
         val start = at(token)
-        assignment(allowColon = true)
+        assignment()
         return when (token.text) {
             "define" -> Entry.Define(definitionBlock(), start)
             "use" -> Entry.Use(value(), start)
@@ -183,7 +215,7 @@ internal class Parser(
                 )
             }
             "replace" -> {
-                if (expect(Kind.WORD, "'true'").text != "true") start.fail("Use '&replace: true'")
+                if (expect(Kind.WORD, "'true'").text != "true") start.fail("Use '&replace = true'")
                 Entry.Replace(start)
             }
             "delete" -> Entry.Delete(list(::key), start)
@@ -201,8 +233,18 @@ internal class Parser(
             "unique" -> Entry.Unique(list(::key), start)
             "before", "after" -> {
                 if (depth == 1) start.fail("'&${token.text}' belongs inside a keyed object")
-                val side = if (token.text == "before") PlacementSide.BEFORE else PlacementSide.AFTER
-                Entry.Place(side, key(), start).also(placements::add)
+                val kind = if (token.text == "before") PlacementKind.BEFORE else PlacementKind.AFTER
+                Entry.Place(kind, key(), start)
+            }
+            "position" -> {
+                if (depth == 1) start.fail("'&position' belongs inside a keyed object")
+                val position = expect(Kind.WORD, "'first' or 'last' for '&position'")
+                val kind = when (position.text) {
+                    "first" -> PlacementKind.FIRST
+                    "last" -> PlacementKind.LAST
+                    else -> at(position).fail("'&position' requires 'first' or 'last'")
+                }
+                Entry.Place(kind, null, start)
             }
             "import" -> Entry.Import(list {
                 val id = readString("quoted reference identifier")
@@ -211,14 +253,16 @@ internal class Parser(
             "export" -> Entry.Export(readString("quoted reference identifier").text, start)
             "modifier_file" -> {
                 if (depth != 1) start.fail("'&modifier_file' belongs in the data file header")
-                Entry.ModifierFile(readString("quoted modifier file path").text, start)
+                val path = readString("quoted modifier file path").text
+                hasModifier = true
+                Entry.ModifierFile(path, start)
             }
             "loc", "output_name" -> {
                 if (depth != 1) start.fail("'&${token.text}' belongs in the data file header")
                 val value = readString("quoted value for '&${token.text}'").text
                 if (token.text == "loc") Entry.Localization(value, start) else Entry.OutputName(value, start)
             }
-            "get_object" -> getObject(start)
+            "get_object", "get_object_all" -> getObject(start, token.text == "get_object_all")
             else -> start.fail("Unknown directive '&" + token.text + "'")
         }
     }
@@ -230,20 +274,8 @@ internal class Parser(
         while (current.kind != Kind.CLOSE) {
             val at = here()
             val name = readIdentifier("definition name")
-            expect(Kind.PAREN, "a parameter signature '(...)' after '$name'")
-            val parameters = linkedMapOf<String, FormalParameter>()
-            while (current.kind != Kind.END_PAREN) {
-                val argAt = here()
-                val parameter = readIdentifier("parameter name")
-                val default = if (current.kind == Kind.OPERATOR && current.text == "=") {
-                    take()
-                    value().also { if (!it.isLiteralDefault()) it.at.fail("A signature default must be a literal value") }
-                } else null
-                if (parameters.put(parameter, FormalParameter(default)) != null) argAt.fail("Duplicate parameter '$parameter'")
-                if (current.kind != Kind.END_PAREN) expect(Kind.COMMA, "',' or ')' in the parameter signature")
-            }
-            take()
-            assignment(allowColon = false)
+            val parameters = if (accept(Kind.PAREN)) signature() else emptyMap()
+            assignment()
             definitionDepth++
             val body = try {
                 value()
@@ -258,54 +290,96 @@ internal class Parser(
         return definitions
     }
 
+    private fun signature(): Map<String, FormalParameter> {
+        val parameters = linkedMapOf<String, FormalParameter>()
+        while (current.kind != Kind.END_PAREN) {
+            val argAt = here()
+            val parameter = readIdentifier("parameter name")
+            val default = if (current.kind == Kind.OPERATOR && current.text == "=") {
+                take()
+                value().also { if (!it.isLiteralDefault()) it.at.fail("A signature default must be a literal value") }
+            } else null
+            if (parameters.put(parameter, FormalParameter(default)) != null) argAt.fail("Duplicate parameter '$parameter'")
+            if (current.kind != Kind.END_PAREN) expect(Kind.COMMA, "',' or ')' in the parameter signature")
+        }
+        take()
+        return parameters
+    }
+
     private fun Expr.isLiteralDefault(): Boolean = when (this) {
         is Expr.Atom -> name is Name.Literal
         is Expr.Array -> items.all { it.isLiteralDefault() }
         is Expr.Block -> entries.all {
-            it is Entry.Field && it.operator == "=" && it.key.name is Name.Literal &&
+            it is Entry.Field && !it.existing && it.operator == "=" && it.key.name is Name.Literal &&
                 (it.key.suffix == null || it.key.suffix is Name.Literal) && it.value.isLiteralDefault()
         }
         else -> false
     }
 
-    private fun getObject(at: Location): Entry.GetObject {
-        expect(Kind.OPEN, "'{' after '&get_object'")
+    private fun getObject(at: Location, all: Boolean): Entry.GetObject {
+        val directive = if (all) "&get_object_all" else "&get_object"
+        expect(Kind.OPEN, "'{' after '$directive'")
         if (++depth > 160) at.fail("Block nesting limit exceeded")
         val seen = hashSetOf<String>()
         var file: Expr? = null
         var path: List<Key>? = null
         var rename: Key? = null
         var overlay: Expr.Block? = null
+        var filter: ObjectFilter? = null
         while (current.kind != Kind.CLOSE) {
             val fieldAt = here()
-            val field = readIdentifier("get_object field name")
-            if (!seen.add(field)) fieldAt.fail("Duplicate get_object field '$field'")
-            assignment(allowColon = false)
+            val field = readIdentifier("$directive member name")
+            if (!seen.add(field)) fieldAt.fail("Duplicate '$directive' member '$field'")
+            assignment()
             when (field) {
                 "file" -> file = value()
                 "path" -> path = buildList {
                     add(key())
                     while (accept(Kind.QUALIFY)) add(key())
                 }
-                "rename" -> rename = key()
+                "rename" -> {
+                    if (all) fieldAt.fail("'$directive' does not support 'rename'")
+                    rename = key()
+                }
+                "filter" -> {
+                    if (!all) fieldAt.fail("'$directive' does not support 'filter'")
+                    filter = objectFilter()
+                }
                 "with" -> overlay = block()
-                else -> fieldAt.fail("Unknown get_object field '$field'")
+                else -> fieldAt.fail("Unknown '$directive' member '$field'")
             }
             requireWhitespace(Kind.CLOSE)
         }
         take()
         depth--
-        return Entry.GetObject(
-            file ?: at.fail("'&get_object' requires a 'file' field"),
-            path ?: at.fail("'&get_object' requires a 'path' field"), rename, overlay, at,
-        )
+        if (file == null && !hasModifier) at.fail("'$directive' requires a 'file' member outside a modifier file")
+        if (path == null && !all) at.fail("'$directive' requires a 'path' member")
+        return Entry.GetObject(file, path.orEmpty(), rename, overlay, all, filter, at)
+    }
+
+    private fun objectFilter(): ObjectFilter {
+        val start = at(expect(Kind.OPEN, "'{' after 'filter'"))
+        if (++depth > 160) start.fail("Block nesting limit exceeded")
+        val members = mutableMapOf<String, List<Key>>()
+        while (current.kind != Kind.CLOSE) {
+            val memberAt = here()
+            val name = readIdentifier("filter member name")
+            if (name != "require" && name != "exclude") memberAt.fail("Unknown 'filter' member '$name'")
+            if (name in members) memberAt.fail("Duplicate 'filter' member '$name'")
+            assignment()
+            members[name] = list(::key)
+            requireWhitespace(Kind.CLOSE)
+        }
+        take()
+        depth--
+        return ObjectFilter(members["require"].orEmpty(), members["exclude"].orEmpty())
     }
 
     private fun fieldBlock(): Map<String, Expr> {
         val fields = linkedMapOf<String, Expr>()
         for (entry in block().entries) {
             val literal = (entry as? Entry.Field)?.key?.name as? Name.Literal
-            if (entry !is Entry.Field || literal == null || literal.quoted || entry.key.suffix != null || entry.operator != "=") {
+            if (entry !is Entry.Field || entry.existing || literal == null || literal.quoted || entry.key.suffix != null || entry.operator != "=") {
                 entry.at.fail("Expected a named field with '='")
             }
             if (fields.put(literal.text, entry.value) != null) entry.at.fail("Duplicate field '" + literal.text + "'")
@@ -336,8 +410,7 @@ internal class Parser(
         return token.text
     }
 
-    private fun assignment(allowColon: Boolean) {
-        if (allowColon && accept(Kind.COLON)) return
+    private fun assignment() {
         val operator = expect(Kind.OPERATOR, "'='")
         if (operator.text != "=") at(operator).fail("Expected '='")
     }
@@ -433,6 +506,7 @@ internal class Parser(
     private fun at(token: Token) = Location(source, token.start)
 
     private fun expect(kind: Kind, expected: String): Token {
+        if (current.kind == Kind.COLON) here().fail(colonAssignment)
         if (current.kind != kind) here().fail("Expected $expected")
         return take()
     }
@@ -447,7 +521,7 @@ internal class Parser(
         val token = current
         token.parameter?.let(::checkParameterReference)
         previousEnd = token.end
-        current = lexer.next()
+        lookahead = null
         return token
     }
 
@@ -458,14 +532,14 @@ internal class Parser(
     }
 
     private companion object {
-        val headerDirectives = setOf("import", "define", "modifier_file", "loc", "output_name")
+        const val colonAssignment = "Use '=' for EFDF assignment"
         val literalKinds = setOf(Kind.WORD, Kind.BARE_STRING, Kind.QUOTED, Kind.FORMAT_BARE, Kind.FORMAT_QUOTED)
     }
 }
 
 private enum class Kind {
     END, WORD, QUOTED, BARE_STRING, FORMAT_QUOTED, FORMAT_BARE, OPERATOR,
-    OPEN, CLOSE, LIST, END_LIST, PAREN, END_PAREN, AT, PARAMETER, PERCENT, DIRECTIVE, COLON, QUALIFY, COMMA,
+    OPEN, CLOSE, LIST, END_LIST, PAREN, END_PAREN, AT, PARAMETER, PERCENT, DIRECTIVE, QUALIFY, COLON, COMMA,
 }
 
 private data class Token(
@@ -487,15 +561,36 @@ private class Lexer(
 ) {
     private var index = startOffset ?: if (text.startsWith('\uFEFF')) 1 else 0
 
-    fun next(): Token {
+    fun localizationValue(): Token {
+        val start = index++
+        check(text[start] == '"')
+        return quoted(start, '"', formatted = false, localization = true)
+    }
+
+    fun peekSignificant(): Char {
         while (index < text.length) {
+            when {
+                text[index].isWhitespace() -> index++
+                text[index] == '#' -> while (index < text.length && text[index] !in "\n\r") index++
+                else -> return text[index]
+            }
+        }
+        return '\u0000'
+    }
+
+    fun startsHeaderDirective(): Boolean {
+        if (peekSignificant() != '&') return false
+        val start = index + 1
+        var end = start
+        while (end < text.length && text[end].isDirectiveChar()) end++
+        return text.substring(start, end) in headerDirectives
+    }
+
+    fun next(): Token {
+        peekSignificant()
+        if (index < text.length) {
             val start = index
             val char = text[index++]
-            if (char.isWhitespace()) continue
-            if (char == '#') {
-                while (index < text.length && text[index] !in "\n\r") index++
-                continue
-            }
             if (char == '"' || !native && char == '\'') return quoted(start, char, false)
             if (!native && char == 'f' && peek() in "\"'") {
                 if (literalOnly) fail(start, "Collection defaults can contain only literal values")
@@ -529,7 +624,7 @@ private class Lexer(
                         return Token(Kind.COLON, start, index)
                     }
                     '&' -> {
-                        while (index < text.length && (text[index].isLetterOrDigit() || text[index] == '_')) index++
+                        while (index < text.length && text[index].isDirectiveChar()) index++
                         if (index == start + 1) fail(start, "Expected a directive name after '&'")
                         return Token(Kind.DIRECTIVE, start, index, text.substring(start + 1, index))
                     }
@@ -602,13 +697,13 @@ private class Lexer(
         while (peek() == ' ' || peek() == '\t') index++
     }
 
-    private fun quoted(start: Int, delimiter: Char, formatted: Boolean): Token {
+    private fun quoted(start: Int, delimiter: Char, formatted: Boolean, localization: Boolean = false): Token {
         val value = StringBuilder()
         val offsets = if (formatted) mutableListOf<Int>() else null
         while (index < text.length) {
             val position = index
             val char = text[index++]
-            if (char == delimiter) {
+            if (char == delimiter && (!localization || endsLocalizationLine())) {
                 val kind = when {
                     formatted && delimiter == '\'' -> Kind.FORMAT_BARE
                     formatted -> Kind.FORMAT_QUOTED
@@ -622,6 +717,12 @@ private class Lexer(
             value.append(if (char == '\\') escape(position) else char)
         }
         fail(start, "Unclosed string")
+    }
+
+    private fun endsLocalizationLine(): Boolean {
+        var tail = index
+        while (tail < text.length && text[tail] in " \t") tail++
+        return tail == text.length || text[tail] in "#\r\n"
     }
 
     private fun escape(start: Int): Char {
@@ -651,10 +752,12 @@ private class Lexer(
     }
 
     private fun peek(): Char = text.getOrElse(index) { '\u0000' }
+    private fun Char.isDirectiveChar(): Boolean = isLetterOrDigit() || this == '_'
     private fun location(offset: Int): Location = Location(source, sourceOffset(offset))
     private fun fail(offset: Int, message: String): Nothing = location(offset).fail(message)
 
     private companion object {
+        val headerDirectives = setOf("loc", "output_name", "modifier_file")
         val defaultNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
     }
 }

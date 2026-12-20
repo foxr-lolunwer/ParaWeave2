@@ -7,6 +7,8 @@
     <depends>com.intellij.modules.lang</depends>
     <extensions defaultExtensionNs="com.intellij">
         <fileType name="ParaWeave EFDF" language="EFDF" implementationClass="dev.foxr.paraweave.intellij.lang.EfdfFileType" fieldName="INSTANCE" extensions="efdf"/>
+        <fileIconProvider implementation="dev.foxr.paraweave.intellij.projectview.EfdfFileIconProvider"/>
+        <iconProvider implementation="dev.foxr.paraweave.intellij.projectview.EfdfPsiFileIconProvider"/>
         <lang.parserDefinition language="EFDF" implementationClass="dev.foxr.paraweave.intellij.lang.EfdfParserDefinition"/>
         <lang.syntaxHighlighterFactory language="EFDF" implementationClass="dev.foxr.paraweave.intellij.editor.EfdfHighlighterFactory"/>
         <colorSettingsPage implementation="dev.foxr.paraweave.intellij.editor.EfdfColorSettings"/>
@@ -26,7 +28,15 @@
         <annotator language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfHighlighting"/>
         <completion.contributor language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfCompletion"/>
         <completion.contributor language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfArgumentCompletion"/>
+        <completion.contributor language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfMacroCompletion"/>
+        <completion.contributor language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfDirectiveFieldCompletion"/>
+        <typedHandler implementation="dev.foxr.paraweave.intellij.insight.EfdfCompletionAutoPopup"/>
+        <platform.backend.documentation.targetProvider implementation="dev.foxr.paraweave.intellij.insight.EfdfMacroDocumentation"/>
         <codeInsight.parameterInfo language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfMacroParameterInfo"/>
+        <codeInsight.declarativeInlayProvider language="EFDF" group="PARAMETERS_GROUP"
+                                             providerId="paraweave.positional.parameters" isEnabledByDefault="true"
+                                             bundle="messages.EfdfBundle" nameKey="inlay.positional.parameters"
+                                             implementationClass="dev.foxr.paraweave.intellij.insight.EfdfPositionalParameterHints"/>
         <lang.findUsagesProvider language="EFDF" implementationClass="dev.foxr.paraweave.intellij.insight.EfdfFindUsages"/>
         <treeStructureProvider implementation="dev.foxr.paraweave.intellij.projectview.EfdfNestingProvider"
                                order="before NestingTreeStructureProvider"/>

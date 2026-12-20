@@ -5,6 +5,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.StoragePathMacros
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SimpleModificationTracker
 import com.intellij.util.messages.Topic
@@ -118,6 +119,13 @@ internal fun isReferenceOrConfigurationName(name: String): Boolean =
     isReferenceFileName(name) || ParaWeaveEngine.isConfigurationFile(name)
 
 internal fun isReferenceFileName(name: String): Boolean = name.endsWith(".ref.efdf", true)
+
+internal fun unsavedCompilationFiles(): Map<Path, String> {
+    val manager = FileDocumentManager.getInstance()
+    return manager.unsavedDocuments.mapNotNull { document ->
+        manager.getFile(document)?.let(::localPath)?.let { it to document.immutableCharSequence.toString() }
+    }.toMap()
+}
 
 internal fun configuredInputPaths(root: Path, references: List<ReferenceSetting>, pathTable: String): Set<Path> =
     (references.map { it.path } + pathTable).filter { it.isNotBlank() }.mapNotNullTo(hashSetOf()) {

@@ -89,7 +89,7 @@ internal fun createEfdfFile(
 private const val EFDF_SUFFIX = ".efdf"
 
 private val suffixPresets = listOf(EFDF_SUFFIX) +
-    (liftableExtensions + listOf("yml", "ref", "paths", "mod")).map { "." + it + EFDF_SUFFIX }
+    (liftableExtensions + listOf("ref", "paths", "mod")).map { "." + it + EFDF_SUFFIX }
 
 internal fun efdfFileName(input: String, suffix: String = EFDF_SUFFIX): String? {
     val base = input.trim()
@@ -104,7 +104,7 @@ internal data class NewReferenceTemplate(val text: String, val caretOffset: Int,
 
 internal fun newReferenceTemplate(exportInput: String, addToList: Boolean): NewReferenceTemplate {
     val exportName = exportInput.trim().takeIf { addToList && it.isNotEmpty() }
-    val exportStart = "&export: \""
+    val exportStart = "&export = \""
     val defineStart = exportStart + exportName.orEmpty() + "\"\n\n&define = {\n    "
     val caretOffset = if (exportName == null) exportStart.length else defineStart.length
     return NewReferenceTemplate(defineStart + "\n}\n", caretOffset, exportName != null)

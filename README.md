@@ -32,6 +32,8 @@ paraweave compile-all src/a.txt.efdf src/b.txt.efdf --root src --jobs 2 -o out
 
 Use `paraweave --help` for the full list of options. Kotlin and Java callers can depend on the `:engine` module and call `dev.foxr.paraweave2.ParaWeaveEngine` with in-memory input and output.
 
+Use `=` for EFDF assignments. For overlays, declare `&modifier_file = "original.gui"` and compile with `compile` or `compileAll`.
+
 ## Build the JetBrains plugin
 
 Run `:jetbrains-plugin:buildPlugin` with the Gradle wrapper. The task builds an installation ZIP in `jetbrains-plugin/build/distributions/`. Install it from disk in the IDE's plugin settings and open the **ParaWeave** tool window. You can pass `-PparaweaveIdePath=<path>` to build against a local IDE installation. The plugin declares compatibility with IntelliJ Platform builds `252` through `262.*`.

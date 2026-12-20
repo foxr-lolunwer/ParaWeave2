@@ -32,6 +32,8 @@ paraweave compile-all src/a.txt.efdf src/b.txt.efdf --root src --jobs 2 -o out
 
 运行 `paraweave --help` 可查看完整选项。Kotlin 和 Java 调用方可以依赖 `:engine` 模块，调用 `dev.foxr.paraweave2.ParaWeaveEngine` 处理内存中的输入和输出。
 
+EFDF 统一使用 `=` 赋值。局部覆盖文件写入 `&modifier_file = "original.gui"`，然后调用 `compile` 或 `compileAll`。
+
 ## 构建 JetBrains 插件
 
 使用 Gradle Wrapper 运行 `:jetbrains-plugin:buildPlugin`，安装 ZIP 位于 `jetbrains-plugin/build/distributions/`。在 IDE 的插件设置中从磁盘安装 ZIP，再打开 **ParaWeave** 工具窗口。可通过 `-PparaweaveIdePath=<path>` 指定本机 IDE。插件声明兼容 IntelliJ Platform 构建 `252` 至 `262.*`。

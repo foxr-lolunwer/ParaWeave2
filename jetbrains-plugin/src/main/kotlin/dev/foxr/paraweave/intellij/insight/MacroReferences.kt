@@ -61,14 +61,29 @@ internal class EfdfMacroIndex(private val project: Project) {
     }
 
     fun resolve(file: EfdfFile, call: MacroCall): ResolvedMacro? {
+        val namespace = call.namespace ?: return symbols(file).local(call.name, call.start)?.let { ResolvedMacro(file, it) }
+        val target = imported(file, namespace) ?: return null
+        return exported(target).singleOrNull { it.name == call.name }?.let { ResolvedMacro(target, it) }
+    }
+
+    fun namespaces(file: EfdfFile): List<String> = symbols(file).imports.filter { imported(file, it) != null }
+
+    fun exportedDefinitions(file: EfdfFile, namespace: String): List<ResolvedMacro> {
+        val target = imported(file, namespace) ?: return emptyList()
+        return exported(target).groupBy { it.name }.values.mapNotNull { group ->
+            group.singleOrNull()?.let { ResolvedMacro(target, it) }
+        }
+    }
+
+    private fun imported(file: EfdfFile, namespace: String): EfdfFile? {
         val local = symbols(file)
-        val namespace = call.namespace
-        if (namespace == null) return local.local(call.name, call.token.start)?.let { ResolvedMacro(file, it) }
         if (namespace !in local.imports || local.export != null) return null
-        val target = exports.value[namespace]?.singleOrNull() ?: return null
+        return exports.value[namespace]?.singleOrNull()
+    }
+
+    private fun exported(target: EfdfFile): Sequence<MacroSymbol> {
         val declarations = symbols(target)
-        val definition = declarations.definitions.singleOrNull { it.name == call.name && it.scope == declarations.root } ?: return null
-        return ResolvedMacro(target, definition)
+        return declarations.definitions.asSequence().filter { it.scope == declarations.root }
     }
 }
 
